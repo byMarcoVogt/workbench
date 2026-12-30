@@ -16,6 +16,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import nightshift as ns  # noqa: E402
 
+# this checkout's own map: route's settings on the machine may name another checkout
+os.environ["ROUTE_MODEL_MAP"] = str(HERE.parents[2] / "model-map.md")
+
 A, B = "o/a", "o/b"
 
 
@@ -364,7 +367,9 @@ class Homes(unittest.TestCase):
 
     def test_model_map_rows(self):
         r = ns.row("build-large")
-        self.assertTrue(r["model"].startswith("claude-"))
+        # a class such as opus, or an id such as claude-opus-5-5, exactly as it goes to the Claude command line
+        classes = "|".join(f for f in ns.route.Claude.families if f != "claude")
+        self.assertRegex(r["model"], rf"\A(claude-)?({classes})(-\d+)*\Z")
         self.assertTrue(r["effort"])
 
     def test_dry_run_starts_nothing(self):
