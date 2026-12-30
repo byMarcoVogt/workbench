@@ -16,6 +16,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import nightshift as ns  # noqa: E402
 
+# this checkout's own map: route's settings on the machine may name another checkout
+os.environ["ROUTE_MODEL_MAP"] = str(HERE.parents[2] / "model-map.md")
+
 A, B = "o/a", "o/b"
 
 
