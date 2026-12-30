@@ -523,11 +523,13 @@ class Guard(unittest.TestCase):
             self.assertIsNone(self.deny(c), c)
 
     def test_live_clone_is_read_only(self):
-        for c in ("git commit -m x", "git checkout -b work", "git reset --hard HEAD~1", "git stash", "git add ."):
+        for c in ("git commit -m x", "git checkout -b work", "git reset --hard HEAD~1", "git stash", "git add .",
+                  "git stash pop", "git stash drop", "git stash push -m list", "git stash\nlist", "git stash list; git stash clear"):
             self.assertIsNotNone(self.deny(c, cwd="C:/Claude/skills"), c)
         self.assertIsNotNone(self.deny("git -C C:/Claude/skills-private checkout issue-3", cwd="C:/elsewhere"))
         self.assertIsNotNone(self.deny("cd C:\\Claude\\skills; git switch work", cwd="C:/elsewhere", tool="PowerShell"))
-        for c in ("git status", "git log --oneline -5", "git pull --ff-only", "git worktree add ../x -b y origin/main"):
+        for c in ("git status", "git log --oneline -5", "git pull --ff-only", "git worktree add ../x -b y origin/main",
+                  "git stash list", "git stash show -p stash@{0}", "git status --short; git stash list | head -5"):
             self.assertIsNone(self.deny(c, cwd="C:/Claude/skills"), c)
 
     def test_git_bash_paths_and_stepping_out_of_the_live_clone(self):
