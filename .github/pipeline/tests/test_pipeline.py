@@ -1287,16 +1287,30 @@ class RunTests(unittest.TestCase):
             env = dict(os.environ)
             self.assertEqual(merge.run_tests([sys.executable, "-c", "import os, sys; print(os.getcwd()); sys.exit(3)"], work, env, log, 60), 3)
             self.assertEqual(Path(log.read_text().strip()).resolve(), work.resolve())
-            alive = work / "alive"
-            late = f"import time; time.sleep(6); open({str(alive)!r}, 'w').close()"
-            sleeper = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {late!r}])"
-            start = time.time()
-            with self.assertRaises(merge.Failed):
-                merge.run_tests([sys.executable, "-c", sleeper], work, env, log, 2)
-            self.assertLess(time.time() - start, 5)
-            if os.name == "nt":
-                time.sleep(6)
-                self.assertFalse(alive.exists(), "the grandchild was still running after the timeout")
+            # The grandchild writes its process id and holds that file open for two minutes. On a busy machine it may not
+            # be up when the timeout strikes, and then nothing is tested: so again with a longer timeout.
+            for limit in (2, 10, 40):
+                held = work / f"held-{limit}"
+                hold = (f"import os, time; f = open({str(held)!r}, 'w'); f.write(str(os.getpid())); f.flush(); time.sleep(120)")
+                sleeper = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {hold!r}])"
+                start = time.time()
+                with self.assertRaises(merge.Failed):
+                    merge.run_tests([sys.executable, "-c", sleeper], work, env, log, limit)
+                self.assertLess(time.time() - start, limit + 40, "it waited for the grandchild")
+                if held.exists() and held.read_text():
+                    break
+            else:
+                self.fail("the grandchild never started, so nothing was tested")
+            if os.name != "nt":
+                os.kill(int(held.read_text()), 9)       # only Windows ends the whole tree; leave nothing behind here
+                return
+            end = time.time() + 30
+            while held.exists():        # Windows deletes the file only once the process that holds it is gone
+                try:
+                    held.unlink()
+                except PermissionError:
+                    self.assertLess(time.time(), end, "the grandchild was still running after the timeout")
+                    time.sleep(0.2)
 
 
 class GuardWithoutGate(unittest.TestCase):
