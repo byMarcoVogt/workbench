@@ -108,7 +108,9 @@ def checks(repo: str, sha: str) -> dict:
 
     runs, by_hand = paged_runs(repo, sha), set()
     if any(c["conclusion"] == "skipped" for c in runs):
-        found = api(f"repos/{repo}/actions/runs?head_sha={sha}&event=workflow_dispatch&per_page=100") or {}
+        found = api(f"repos/{repo}/actions/runs?head_sha={sha}&event=workflow_dispatch&per_page=100")
+        if found is None:
+            raise Failed("GitHub does not say which run a skipped check belongs to, nothing was merged.")
         by_hand = {r["check_suite_id"] for r in found.get("workflow_runs", [])}
     for c in runs:
         if c["status"] != "completed":
@@ -232,10 +234,10 @@ def start_tests(repo: str, pr: dict) -> bool:
 def wait_checks(repo: str, number: int, sha: str, seconds: int) -> None:
     """For a repo without a gate: wait until there is at least one check and every check is green. A red one
     refuses at once, a pending or missing one after the wait. Without any check it refuses a conflict at once and
-    otherwise asks once for the tests, if the wait leaves them time; when they cannot be started, it stops waiting
-    after WAIT_GATE. The one exception is in local_tests()."""
+    otherwise asks once for the tests, if the wait leaves them time; when they cannot be started, it waits only
+    WAIT_GATE for a first check. The one exception is in local_tests()."""
     start, asked = time.time(), False
-    end = start + seconds
+    end = first = start + seconds       # first: until when a check has to be there at all
     while True:
         got = checks(repo, sha)
         if not got:
@@ -244,7 +246,7 @@ def wait_checks(repo: str, number: int, sha: str, seconds: int) -> None:
             if not asked and START_AFTER <= time.time() - start < seconds:
                 asked = True
                 if pr["head"]["sha"] != sha or not start_tests(repo, pr):
-                    end = min(end, start + WAIT_GATE)
+                    first = min(end, start + WAIT_GATE)
         red = {n: v for n, v in got.items() if v[0] not in ("success", "pending")}
         if red:
             command = local_command(repo)
@@ -254,7 +256,7 @@ def wait_checks(repo: str, number: int, sha: str, seconds: int) -> None:
                          "\n".join(f"  {n}: {state} {text}".rstrip() for n, (state, text) in red.items()))
         if got and all(state == "success" for state, _ in got.values()):
             return
-        if time.time() > end:
+        if time.time() > (end if got else first):
             if not got:
                 raise Failed("No check has reported on this commit, nothing was merged. A repo without a gate is "
                              "merged only on green checks.")

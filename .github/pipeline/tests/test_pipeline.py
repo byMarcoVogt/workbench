@@ -525,12 +525,14 @@ class Guard(unittest.TestCase):
     def test_live_clone_is_read_only(self):
         for c in ("git commit -m x", "git checkout -b work", "git reset --hard HEAD~1", "git stash", "git add .",
                   "git stash pop", "git stash drop", "git stash push -m list", "git stash\nlist", "git stash list; git stash clear",
-                  "git stash show -p --output=x.patch", "git stash list -p --outpu x.patch", 'git stash show -p --"output"=x'):
+                  "git stash show -p --output=x.patch", "git stash list -p --outpu x.patch", 'git stash show -p --"output"=x',
+                  "git stash show -p --format='a;b' --output=x", "git stash show -p \\\n --output=x", "git stash list 2>&1 --output=x"):
             self.assertIsNotNone(self.deny(c, cwd="C:/Claude/skills"), c)
         self.assertIsNotNone(self.deny("git -C C:/Claude/skills-private checkout issue-3", cwd="C:/elsewhere"))
         self.assertIsNotNone(self.deny("cd C:\\Claude\\skills; git switch work", cwd="C:/elsewhere", tool="PowerShell"))
         for c in ("git status", "git log --oneline -5", "git pull --ff-only", "git worktree add ../x -b y origin/main",
-                  "git stash list", "git stash list --oneline", "git stash show -p stash@{0}", "git status --short; git stash list | head -5"):
+                  "git stash list", "git stash list --oneline", "git stash show -p --output-indicator-new=x",
+                  "git stash show -p stash@{0}", "git status --short; git stash list | head -5"):
             self.assertIsNone(self.deny(c, cwd="C:/Claude/skills"), c)
 
     def test_git_bash_paths_and_stepping_out_of_the_live_clone(self):
@@ -1156,6 +1158,8 @@ class MergeWithoutGate(unittest.TestCase):
             self.assertIn("No check has reported", err, kw)
             self.assertLess(waited, 200, "no use waiting for tests that nobody started")
         self.assertEqual(self.start(wait=0)[1], [], "too short a wait to use the result")
+        waited = self.start(workflow=False, own_start=120, checks_after=(("tests", "in_progress", None),))[3]
+        self.assertGreaterEqual(waited, 900, "a check that comes late still gets the whole wait")
 
     def test_a_conflict_is_named_at_once(self):
         puts, asked, err, waited = self.start(mergeable=False)
