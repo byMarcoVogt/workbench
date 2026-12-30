@@ -1339,6 +1339,14 @@ class LocalTests(unittest.TestCase):
         self.assertIn("red", err or "")
 
 
+class Output(unittest.TestCase):
+    def test_a_character_the_console_cannot_print_does_not_stop_a_script(self):
+        code = "import common; common.main(lambda: print('ok \\u2713'))"
+        env = {**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"}
+        p = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parent.parent, env=env, capture_output=True)
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, b"ok ?"), p.stderr)
+
+
 class CloudTests(unittest.TestCase):
     """cloud_tests.py against a real repo in a folder: what it pushes is what the command did."""
     def test_it_records_the_real_exit_code_on_main_with_the_head_merged_in(self):

@@ -68,6 +68,9 @@ def repo_entry(key: str) -> dict:
 
 
 def main(fn) -> None:
+    for out in (sys.stdout, sys.stderr):        # a test log may hold a character Windows cannot print, that must not stop a merge
+        if hasattr(out, "reconfigure"):
+            out.reconfigure(errors="replace")
     try:
         sys.exit(fn() or 0)
     except Failed as e:
