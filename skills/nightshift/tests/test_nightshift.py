@@ -367,9 +367,9 @@ class Homes(unittest.TestCase):
 
     def test_model_map_rows(self):
         r = ns.row("build-large")
-        # a class such as opus or a full id such as claude-opus-5-5: both as the Claude command line takes them
-        self.assertIn(ns.route.tokens(r["model"])[0], ns.route.Claude.families)
-        self.assertEqual(r["model"], ns.route.Claude().spell(r["model"]))
+        # a class such as opus, or an id such as claude-opus-5-5, exactly as it goes to the Claude command line
+        classes = "|".join(f for f in ns.route.Claude.families if f != "claude")
+        self.assertRegex(r["model"], rf"\A(claude-)?({classes})(-\d+)*\Z")
         self.assertTrue(r["effort"])
 
     def test_dry_run_starts_nothing(self):
