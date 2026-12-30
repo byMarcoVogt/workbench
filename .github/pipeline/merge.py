@@ -10,16 +10,28 @@ A repo without a gate (no .github/pipeline on its main and not in the pipeline c
 a test workflow) is merged here too, so there stays one way to merge: it waits until every check and status on
 the PR's head commit is green, merges exactly that commit, and then only fetches the live copy on this machine.
 The owner keeps edits in such live copies, so they are never pulled or reset.
+
+When GitHub starts no tests because the account's minutes are used up or a payment failed, a repo named under
+"local_tests" in the pipeline config is tested here instead, see local_tests(). A test that ran and is red always
+stops the merge, and once GitHub starts tests again the local run is no longer accepted.
 """
 import argparse
+import os
+import subprocess
+import tempfile
 import time
 from pathlib import Path
 
 import rules
-from common import CONTEXTS, Failed, api, config, main, paged, repo_entry, run
+from common import CONTEXTS, NO_WINDOW, Failed, api, config, main, paged, repo_entry, run
 from sync import sync
 
 OK = {"success", "neutral", "skipped"}      # a check run that ended like this does not stand in the way
+KEEP_ENV = {"PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE",
+            "HOMEDRIVE", "HOMEPATH", "USERNAME", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+            "PROGRAMW6432", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "LANG"}
+# GitHub's own note on a job it did not start for lack of paid minutes. Any other failure is a real one.
+NOT_STARTED = "The job was not started because recent account payments have failed or your spending limit needs to be increased."
 
 
 def statuses(repo: str, sha: str) -> dict:
@@ -68,10 +80,21 @@ def has_gate(repo: str) -> bool:
     return api(f"repos/{repo}/contents/.github/pipeline") is not None
 
 
+def paged_runs(repo: str, sha: str, every: str = "latest") -> list:
+    """every="all" also returns the runs an older attempt left, which GitHub hides by default."""
+    out, page = [], 1
+    while True:
+        batch = (api(f"repos/{repo}/commits/{sha}/check-runs?filter={every}&per_page=100&page={page}") or {}).get("check_runs", [])
+        out += batch
+        if len(batch) < 100:
+            return out
+        page += 1
+
+
 def checks(repo: str, sha: str) -> dict:
     """Every check run and every status on this commit: {name: (state, text)}. state is success, pending or the
     red result GitHub gave. Two checks of the same name both count: one does not hide the other."""
-    got, page = {}, 1
+    got = {}
 
     def add(name: str, value: tuple) -> None:
         key, n = name, 2
@@ -79,30 +102,108 @@ def checks(repo: str, sha: str) -> dict:
             key, n = f"{name} ({n})", n + 1
         got[key] = value
 
-    while True:
-        batch = (api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100&page={page}") or {}).get("check_runs", [])
-        for c in batch:
-            if c["status"] != "completed":
-                add(c["name"], ("pending", c["status"]))
-            else:
-                add(c["name"], ("success" if c["conclusion"] in OK else c["conclusion"] or "failure", ""))
-        if len(batch) < 100:
-            break
-        page += 1
+    for c in paged_runs(repo, sha):
+        if c["status"] != "completed":
+            add(c["name"], ("pending", c["status"]))
+        else:
+            add(c["name"], ("success" if c["conclusion"] in OK else c["conclusion"] or "failure", ""))
     combined = api(f"repos/{repo}/commits/{sha}/status") or {"statuses": []}
     for st in combined["statuses"]:
         add(st["context"], (st["state"], st["description"] or ""))
     return got
 
 
-def wait_checks(repo: str, sha: str, seconds: int) -> None:
+def not_started(repo: str, sha: str) -> bool:
+    """True when nothing on this commit is red or pending except jobs GitHub did not start for billing reasons,
+    and there is at least one of those. Older attempts count: a red test that was started again stays red."""
+    runs = paged_runs(repo, sha, "all")
+    red = [c for c in runs if c["status"] != "completed" or c["conclusion"] not in OK]
+    combined = api(f"repos/{repo}/commits/{sha}/status") or {"statuses": []}
+    if not red or any(st["state"] != "success" for st in combined["statuses"]):
+        return False
+    for c in red:
+        if c["status"] != "completed" or c["conclusion"] != "failure" or (c.get("app") or {}).get("slug") != "github-actions":
+            return False
+        notes = api(f"repos/{repo}/check-runs/{c['id']}/annotations") or []
+        if len(notes) != 1 or not (notes[0].get("message") or "").startswith(NOT_STARTED):
+            return False
+    return True
+
+
+def local_command(repo: str) -> list | None:
+    """The test command for this repo from the pipeline config: {"local_tests": {"owner/name": ["python", ...]}}."""
+    try:
+        found = {k.lower(): v for k, v in config().get("local_tests", {}).items()}.get(repo.lower())
+    except Failed:
+        return None
+    return found or None
+
+
+def main_sha(repo: str) -> str:
+    return api(f"repos/{repo}/git/ref/heads/main")["object"]["sha"]
+
+
+def run_tests(command: list, work: Path, env: dict, log: Path, seconds: int) -> int:
+    """Exit code of the command. The output goes to a file: a pipe would stay open as long as any grandchild lives."""
+    with open(log, "wb") as out:
+        p = subprocess.Popen(command, cwd=work, env=env, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             creationflags=NO_WINDOW)
+        try:
+            return p.wait(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            if os.name == "nt":
+                run(["taskkill", "/F", "/T", "/PID", str(p.pid)], check=False)
+            p.kill()
+            p.wait()
+            raise Failed(f"The local tests did not finish within {seconds // 60} minutes, nothing was merged.")
+
+
+def local_tests(repo: str, number: int, sha: str, command: list) -> None:
+    """Run the repo's tests on this machine, in a fresh clone, on main with exactly this commit merged in (what
+    GitHub tests too). Anything but exit code 0 refuses. Afterwards everything the result rests on is looked up
+    again: the PR's commit and base, main, and that GitHub still has not started a test."""
+    def target() -> tuple:
+        pr = api(f"repos/{repo}/pulls/{number}")
+        source = ((pr["head"].get("repo") or {}).get("full_name") or "").lower()
+        if pr["base"]["ref"] != "main" or source != repo.lower():
+            raise Failed("The local tests stand in only for a pull request from this repo into main, nothing was merged.")
+        return pr["head"]["sha"], main_sha(repo)
+
+    head, base = before = target()
+    if head != sha:
+        raise Failed("The pull request moved on, nothing was merged. Run merge.py again for the new commit.")
+    with tempfile.TemporaryDirectory(prefix="merge-tests-", ignore_cleanup_errors=True) as tmp:
+        work, log = Path(tmp) / "repo", Path(tmp) / "log.txt"
+        run(["gh", "repo", "clone", repo, str(work), "--", "--quiet"])
+        run(["git", "fetch", "--quiet", "origin", f"refs/pull/{number}/head"], cwd=work)
+        run(["git", "checkout", "--quiet", "--detach", base], cwd=work)
+        run(["git", "-c", "user.name=merge", "-c", "user.email=merge@localhost", "merge", "--quiet", "--no-edit", sha], cwd=work)
+        print(f"GitHub did not start the tests (billing). Running them here on {sha[:7]} with main {base[:7]}: {' '.join(command)}", flush=True)
+        # only what a program needs to run: no setting of the calling session may point the tests at other files
+        env = {k: v for k, v in os.environ.items() if k.upper() in KEEP_ENV}
+        try:
+            code = run_tests(command, work, env, log, 1800)
+        except OSError as e:
+            raise Failed(f"The local tests did not start, nothing was merged: {e}")
+        text = log.read_text("utf-8", errors="replace") if log.exists() else ""
+    if code:
+        raise Failed(f"The local tests are red on {sha[:7]}, nothing was merged:\n{text.strip()[-3000:]}")
+    if target() != before or not not_started(repo, sha):
+        raise Failed("The pull request, main or its checks moved on while the local tests ran, nothing was merged. Run merge.py again.")
+    print("local tests green")
+
+
+def wait_checks(repo: str, number: int, sha: str, seconds: int) -> None:
     """For a repo without a gate: wait until there is at least one check and every check is green. A red one
-    refuses at once, a pending or missing one after the wait."""
+    refuses at once, a pending or missing one after the wait. The one exception is in local_tests()."""
     end = time.time() + seconds
     while True:
         got = checks(repo, sha)
         red = {n: v for n, v in got.items() if v[0] not in ("success", "pending")}
         if red:
+            command = local_command(repo)
+            if command and not_started(repo, sha):
+                return local_tests(repo, number, sha, command)
             raise Failed("A check is red on this commit, nothing was merged:\n" +
                          "\n".join(f"  {n}: {state} {text}".rstrip() for n, (state, text) in red.items()))
         if got and all(state == "success" for state, _ in got.values()):
@@ -139,7 +240,7 @@ def merge_nogate(repo: str, number: int, pr: dict, wait: int, live: str | None =
         if pr["state"] != "open":
             raise Failed(f"Pull request {number} is closed, not merged.")
         sha = pr["head"]["sha"]
-        wait_checks(repo, sha, wait)
+        wait_checks(repo, number, sha, wait)
         now = api(f"repos/{repo}/pulls/{number}")
         if now["head"]["sha"] != sha:
             raise Failed(f"The pull request moved on from {sha[:7]} to {now['head']['sha'][:7]} while its checks "

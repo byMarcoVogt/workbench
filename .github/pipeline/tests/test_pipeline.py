@@ -1097,6 +1097,125 @@ class MergeWithoutGate(unittest.TestCase):
         self.assertIn("gate is not green", str(err))
 
 
+class LocalTests(unittest.TestCase):
+    """merge.py runs the tests here only when GitHub did not start them for billing reasons and the config names the repo."""
+    NOTE = "The job was not started because recent account payments have failed or your spending limit needs to be increased. Please check"
+    UNSTARTED = ("tests", "completed", "failure", NOTE)
+
+    def go(self, before, code=0, configured=True, heads=(SHA, SHA), mains=(OTHER, OTHER), statuses=(), app="github-actions", conflict=False,
+           hang=False, later=None, bases=("main",), source="me/lab"):
+        import merge
+        from unittest import mock
+        puts, ran, git, tips = [], [], [], iter(mains)
+        pulls, base = iter([SHA, *heads, heads[-1]]), iter([bases[0], *bases, bases[-1], bases[-1]])
+
+        def api(path, method="GET", fields=None, raw=False):
+            if method == "PUT":
+                puts.append(fields)
+            if path.endswith("/pulls/5"):
+                return {"merged": False, "state": "open", "title": "fix: x",
+                        "base": {"ref": next(base)},
+                        "head": {"sha": next(pulls), "ref": "fix-x", "repo": {"full_name": source}}}
+            if "/contents/.github/pipeline" in path:
+                return None
+            runs = later if later and ran else before
+            if path.endswith("/annotations"):
+                note = runs[int(path.split("/")[-2])][3]
+                return [{"message": n} for n in ([note] if isinstance(note, str) else note) if n]
+            if "/check-runs" in path:
+                return {"check_runs": [{"id": i, "name": r[0], "status": r[1], "conclusion": r[2], "app": {"slug": app}}
+                                       for i, r in enumerate(runs) if len(r) == 4 or "filter=all" in path]}
+            if path.endswith("/status"):
+                return {"statuses": [{"context": n, "state": st, "description": ""} for n, st in statuses]}
+            if path.endswith("/git/ref/heads/main"):
+                return {"object": {"sha": next(tips)}}
+            return {}
+
+        def run(args, cwd=None, check=True, stdin=None):
+            git.append((args, cwd))
+            if conflict and "merge" in args:
+                raise merge.Failed("CONFLICT")
+            return ""
+
+        def tests(command, work, env, log, seconds):
+            ran.append((command, work, env, [g for g in git if g[1] == work]))
+            if hang:
+                raise merge.Failed("did not finish")
+            return code
+
+        def no_repo(key):
+            raise merge.Failed("not a pipeline repo")
+        conf = {"repos": [], **({"local_tests": {"Me/Lab": ["python", "all.py"]}} if configured else {})}
+        with mock.patch.object(merge, "api", api), mock.patch.object(merge, "run", run), mock.patch.object(merge, "config", lambda: conf), \
+                mock.patch.object(merge, "repo_entry", no_repo), mock.patch.object(merge.time, "sleep"), \
+                mock.patch.object(merge, "run_tests", tests), mock.patch("builtins.print"), \
+                mock.patch.dict(os.environ, {"GIT_DIR": "x", "PYTHONPATH": "x", "SOME_PROJECT_DIR": "x"}):
+            try:
+                merge.merge("me/lab", 5, wait=0, live="C:/x")
+                return puts, ran, None
+            except merge.Failed as e:
+                return puts, ran, str(e)
+
+    def test_green_local_tests_stand_in_when_github_started_nothing(self):
+        puts, ran, err = self.go([self.UNSTARTED, ("linux", "completed", "skipped", "")])
+        self.assertIsNone(err)
+        self.assertEqual([p["sha"] for p in puts], [SHA])
+        self.assertEqual([r[0] for r in ran], [["python", "all.py"]])
+        _, work, env, git = ran[0]
+        self.assertFalse({"GIT_DIR", "PYTHONPATH", "SOME_PROJECT_DIR"} & set(env))
+        self.assertIn("PATH", {k.upper() for k in env})
+        steps = [g[0] for g in git]
+        self.assertEqual((steps[1][-1], steps[2][-1], "merge" in steps[2], work.name), (OTHER, SHA, True, "repo"))
+
+    def test_red_or_unfinished_local_tests_merge_nothing(self):
+        for kw, text in ((dict(code=1), "local tests are red"), (dict(hang=True), "did not finish"), (dict(conflict=True), "CONFLICT"),
+                         (dict(mains=(OTHER, SHA)), "moved on"), (dict(heads=(SHA, OTHER)), "moved on"), (dict(heads=(OTHER, OTHER)), "moved on"),
+                         (dict(bases=("main", "other")), "into main"), (dict(bases=("other",)), "into main"), (dict(source="fork/lab"), "from this repo"),
+                         (dict(later=[self.UNSTARTED, ("new", "completed", "failure", "Process completed with exit code 1.")]), "moved on"),
+                         (dict(later=[self.UNSTARTED, ("new", "in_progress", None, "")]), "moved on")):
+            puts, _, err = self.go([self.UNSTARTED], **kw)
+            self.assertEqual(puts, [], kw)
+            self.assertIn(text, err or "", kw)
+
+    def test_everything_else_never_reaches_the_local_tests(self):
+        """A test that really ran and is red, a pending or missing one, another app's check, a repo not in the config."""
+        for runs, kw in (([("tests", "completed", "failure", "")], {}), ([("tests", "completed", "failure", "Process completed with exit code 1.")], {}),
+                         ([self.UNSTARTED, ("other", "completed", "failure", "Process completed with exit code 1.")], {}),
+                         ([self.UNSTARTED, ("other", "in_progress", None, "")], {}),
+                         ([self.UNSTARTED, ("tests", "completed", "failure", "Process completed with exit code 1.", "older attempt")], {}),
+                         ([("tests", "completed", "failure", (self.NOTE, "Process completed with exit code 1."))], {}),
+                         ([("tests", "completed", "cancelled", self.NOTE)], {}),
+                         ([], {}), ([self.UNSTARTED], dict(configured=False)), ([self.UNSTARTED], dict(app="someone")),
+                         ([self.UNSTARTED], dict(statuses=(("ci/other", "error"),))), ([self.UNSTARTED], dict(statuses=(("ci/other", "pending"),)))):
+            puts, ran, err = self.go(runs, **kw)
+            self.assertEqual((puts, ran), ([], []), (runs, kw))
+            self.assertTrue(err, (runs, kw))
+
+
+class RunTests(unittest.TestCase):
+    def test_exit_code_folder_and_a_hanging_grandchild(self):
+        import tempfile
+        import time
+
+        import merge
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            work, log = Path(tmp) / "repo", Path(tmp) / "log.txt"
+            work.mkdir()
+            env = dict(os.environ)
+            self.assertEqual(merge.run_tests([sys.executable, "-c", "import os, sys; print(os.getcwd()); sys.exit(3)"], work, env, log, 60), 3)
+            self.assertEqual(Path(log.read_text().strip()).resolve(), work.resolve())
+            alive = work / "alive"
+            late = f"import time; time.sleep(6); open({str(alive)!r}, 'w').close()"
+            sleeper = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {late!r}])"
+            start = time.time()
+            with self.assertRaises(merge.Failed):
+                merge.run_tests([sys.executable, "-c", sleeper], work, env, log, 2)
+            self.assertLess(time.time() - start, 5)
+            if os.name == "nt":
+                time.sleep(6)
+                self.assertFalse(alive.exists(), "the grandchild was still running after the timeout")
+
+
 class GuardWithoutGate(unittest.TestCase):
     def test_merge_py_runs_from_a_worktree_of_a_repo_without_a_gate_and_gh_pr_merge_does_not(self):
         tree = "C:/Claude/.worktrees/Jobby/fix-x"
