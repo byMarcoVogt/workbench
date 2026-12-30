@@ -4,13 +4,13 @@ Which model fills which role, at which effort, and what happens when it is not a
 
 | Role | Does | Does not | Use | Effort | If unavailable |
 |---|---|---|---|---|---|
-| orchestrate | Cuts work into slices, starts the agents that hold the other roles, merges their results, picks for the default row and escalates | Build a slice itself, or check any work | opus-5.5 | medium | sonnet-5.5 medium |
-| build-large | Builds a Large item or any one-way change, from its approved plan to a merged pull request | Check its own work, or build without an approved plan | opus-5.5 | medium | sonnet-5.5 medium |
-| build-small | Builds a Small, two-way item from its issue to a merged pull request | Take on Large or one-way work, or check its own work | sonnet-5.5 | medium | opus-5.5 medium |
-| plan-review | Static verification of a plan before the build: reads it against its criteria, returns findings with the case where each bites | Review a diff, run anything, or rewrite the plan | gpt-6.2-sol | medium | opus-5.5 medium, not the builder |
-| review | Static verification of a pull request: reads the diff and the pass criteria, returns findings with the case where each bites | Run the artifact, review a plan, or patch the code | gpt-6.2-sol | medium | opus-5.5 medium, not the builder |
-| qa | Dynamic verification as a fresh Claude agent with tools to run the artifact (a subagent or a fresh session; not a `route` call, whose Claude calls only read) that knows nothing of the build: runs the final state, checks each pass criterion with its own cases and evidence | Read the diff as its main source, or fix what it finds | opus-5.5 | medium | sonnet-5.5 medium |
-| bulk-read | Reads, searches and summarises many files or pages, and returns findings with their paths | Decide, judge quality, or edit | sonnet-5.5 | medium | opus-5.5 medium |
+| orchestrate | Cuts work into slices, starts the agents that hold the other roles, merges their results, picks for the default row and escalates | Build a slice itself, or check any work | opus | medium | sonnet medium |
+| build-large | Builds a Large item or any one-way change, from its approved plan to a merged pull request | Check its own work, or build without an approved plan | opus | medium | sonnet medium |
+| build-small | Builds a Small, two-way item from its issue to a merged pull request | Take on Large or one-way work, or check its own work | sonnet | medium | opus medium |
+| plan-review | Static verification of a plan before the build: reads it against its criteria, returns findings with the case where each bites | Review a diff, run anything, or rewrite the plan | gpt-sol | medium | opus medium, not the builder |
+| review | Static verification of a pull request: reads the diff and the pass criteria, returns findings with the case where each bites | Run the artifact, review a plan, or patch the code | gpt-sol | medium | opus medium, not the builder |
+| qa | Dynamic verification as a fresh Claude agent with tools to run the artifact (a subagent or a fresh session; not a `route` call, whose Claude calls only read) that knows nothing of the build: runs the final state, checks each pass criterion with its own cases and evidence | Read the diff as its main source, or fix what it finds | opus | medium | sonnet medium |
+| bulk-read | Reads, searches and summarises many files or pages, and returns findings with their paths | Decide, judge quality, or edit | sonnet | medium | opus medium |
 | (default) | Any task outside the rows above | Stay a default for good: a pick that recurs a third time becomes its own row | orchestrator picks among the rows above | medium | park, tell Marco |
 
 ## How to read it
