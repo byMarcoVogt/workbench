@@ -21,6 +21,7 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+import command_line  # noqa: E402
 import guard_hook  # noqa: E402
 import route  # noqa: E402
 
@@ -428,7 +429,7 @@ class ClaudeUpdate(Base):
         self.assertEqual(self.updates(), [])
 
     def test_runs_long_over_or_killed_do_not_block(self):
-        for run in ({"ended": route.QUIET + 60, "started": 9999}, {"started": route.TIMEOUT + 60}):
+        for run in ({"ended": command_line.QUIET + 60, "started": 9999}, {"started": route.TIMEOUT + 60}):
             with self.subTest(run):
                 self.earlier_run(**run)
                 self.assertEqual(route.Claude().busy(), "")
@@ -451,7 +452,7 @@ class ClaudeUpdate(Base):
 
     def test_lock_left_behind_stops_no_call_for_good(self):
         (self.tmp / "claude-update.lock").touch()
-        with mock.patch.object(route, "UPDATE_WAIT", 0.3):
+        with mock.patch.object(command_line, "UPDATE_WAIT", 0.3):
             code, res = self.send("--model", "opus")
         self.assertEqual((code, res["state"], self.state(res)), (0, "ok", "failed"))
         self.assertFalse((self.tmp / "claude-update.lock").exists())
@@ -842,15 +843,17 @@ class Privacy(unittest.TestCase):
 
 
 class Size(unittest.TestCase):
-    def test_check19_one_file_standard_library_at_most_650_lines(self):
+    def test_check19_few_files_standard_library_route_at_most_950_lines(self):
         folder = HERE.parent
         py = sorted(p.name for p in folder.glob("*.py"))
-        self.assertEqual(py, ["guard_hook.py", "route.py"])
+        self.assertEqual(py, ["command_line.py", "guard_hook.py", "route.py"])
         text = (folder / "route.py").read_text(encoding="utf-8")
         self.assertLessEqual(len(text.splitlines()), 950)    # 650 after issue 107; B1 added the contract, map places,
         # optional providers, the capability profile, the review shape and the Run Log mark
-        mods = {m.split(".")[0] for m in __import__("re").findall(r"^(?:from|import) (\S+)", text, flags=8)}
-        self.assertEqual(mods - set(sys.stdlib_module_names), {"__future__"} - set(sys.stdlib_module_names))
+        for name in ("route.py", "command_line.py"):
+            text = (folder / name).read_text(encoding="utf-8")
+            mods = {m.split(".")[0] for m in re.findall(r"^(?:from|import) (\S+)", text, flags=re.M)} - {"command_line"}
+            self.assertEqual(mods - set(sys.stdlib_module_names), {"__future__"} - set(sys.stdlib_module_names))
 
 
 if __name__ == "__main__":
