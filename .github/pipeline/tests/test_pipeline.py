@@ -523,11 +523,16 @@ class Guard(unittest.TestCase):
             self.assertIsNone(self.deny(c), c)
 
     def test_live_clone_is_read_only(self):
-        for c in ("git commit -m x", "git checkout -b work", "git reset --hard HEAD~1", "git stash", "git add ."):
+        for c in ("git commit -m x", "git checkout -b work", "git reset --hard HEAD~1", "git stash", "git add .",
+                  "git stash pop", "git stash drop", "git stash push -m list", "git stash\nlist", "git stash list; git stash clear",
+                  "git stash show -p --output=x.patch", "git stash list -p --outpu x.patch", 'git stash show -p --"output"=x',
+                  "git stash show -p --format='a;b' --output=x", "git stash show -p \\\n --output=x", "git stash list 2>&1 --output=x"):
             self.assertIsNotNone(self.deny(c, cwd="C:/Claude/skills"), c)
         self.assertIsNotNone(self.deny("git -C C:/Claude/skills-private checkout issue-3", cwd="C:/elsewhere"))
         self.assertIsNotNone(self.deny("cd C:\\Claude\\skills; git switch work", cwd="C:/elsewhere", tool="PowerShell"))
-        for c in ("git status", "git log --oneline -5", "git pull --ff-only", "git worktree add ../x -b y origin/main"):
+        for c in ("git status", "git log --oneline -5", "git pull --ff-only", "git worktree add ../x -b y origin/main",
+                  "git stash list", "git stash list --oneline", "git stash show -p --output-indicator-new=x",
+                  "git stash show -p stash@{0}", "git status --short; git stash list | head -5"):
             self.assertIsNone(self.deny(c, cwd="C:/Claude/skills"), c)
 
     def test_git_bash_paths_and_stepping_out_of_the_live_clone(self):
@@ -1013,11 +1018,14 @@ class MergeWithoutGate(unittest.TestCase):
         from unittest import mock
         where = {"full_name": head_repo} if head_repo else None
         calls, pulls = [], iter([dict(self.PR, head={"sha": h, "ref": "fix-x", "repo": where}) for h in heads])
+        no_checks = not runs and not statuses       # then merge.py looks the pull request up once more
 
         def api(path, method="GET", fields=None, raw=False):
             calls.append((method, path, fields))
             if path.endswith("/pulls/5"):
                 return next(pulls)
+            if no_checks and "/actions/workflows/" in path:
+                return None
             if "/contents/.github/pipeline" in path:
                 return [{"name": "merge.py"}] if gate else None
             if "/check-runs" in path:
@@ -1071,6 +1079,111 @@ class MergeWithoutGate(unittest.TestCase):
             self.assertIsInstance(err, Exception, (runs, statuses))
             self.assertEqual(self.merged(calls), [], (runs, statuses))
             self.assertFalse([c for c in calls if c[0] == "RUN"], "nothing fetched when nothing merged")
+
+    def start(self, checks_after=(("tests", "completed", "success"),), mergeable=None, head_repo="me/jobby", workflow=True,
+              refused=False, own_start=None, wait=None, conflict_after=None):
+        """A PR whose head commit has no check at first, on a clock that only sleep moves. own_start: seconds after
+        which GitHub starts the tests itself. Check suite 7 is the run that merge.py started."""
+        import merge
+        from unittest import mock
+        clock, asked, puts = [1000.0], [], []
+        pr = {"merged": False, "state": "open", "title": "fix: x", "mergeable": mergeable, "base": {"ref": "main"},
+              "head": {"sha": SHA, "ref": "fix-x", "repo": {"full_name": head_repo}}}
+
+        def api(path, method="GET", fields=None, raw=False):
+            if method == "PUT":
+                puts.append(fields)
+            if path.endswith("/pulls/5"):
+                late = conflict_after is not None and clock[0] >= 1000 + conflict_after
+                return dict(pr, mergeable=False) if late else pr
+            if "/actions/runs?" in path:
+                return {"workflow_runs": [{"check_suite_id": 7}] if asked else []}
+            if "/contents/.github/pipeline" in path:
+                return None
+            if path.endswith("/dispatches"):
+                if refused:
+                    raise merge.Failed("HTTP 422: Workflow does not have 'workflow_dispatch' trigger")
+                asked.append((path, method, fields, clock[0] - 1000))
+                return None
+            if "/actions/workflows/" in path:
+                return {"id": 1} if workflow else None
+            if "/check-runs" in path:
+                there = asked or (own_start is not None and clock[0] >= 1000 + own_start)
+                return {"check_runs": [{"name": n, "status": s, "conclusion": c, "check_suite": {"id": 7 if asked else 3}}
+                                       for n, s, c in checks_after] if there else []}
+            if path.endswith("/status"):
+                return {"statuses": []}
+            return {}
+
+        def no_repo(key):
+            raise merge.Failed("not a pipeline repo")
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with mock.patch.object(merge, "api", api), mock.patch.object(merge, "run", lambda *a, **k: ""), \
+                mock.patch.object(merge, "config", lambda: {"repos": []}), mock.patch.object(merge, "repo_entry", no_repo), \
+                mock.patch.object(merge, "time", mock.Mock(time=lambda: clock[0], sleep=sleep)), mock.patch("builtins.print"):
+            try:
+                merge.merge("me/jobby", 5, wait=wait, live="C:/x")
+                err = None
+            except merge.Failed as e:
+                err = str(e)
+        return puts, asked, err, clock[0] - 1000
+
+    def test_a_commit_without_a_check_gets_its_tests_started_once(self):
+        puts, asked, err, _ = self.start()
+        self.assertIsNone(err)
+        self.assertEqual([p["sha"] for p in puts], [SHA])
+        (path, method, fields, after), = asked
+        self.assertEqual((path, method, fields), ("repos/me/jobby/actions/workflows/tests.yml/dispatches", "POST", {"ref": "fix-x"}))
+        self.assertGreaterEqual(after, 60, "GitHub gets a minute to start them itself")
+
+    def test_started_tests_still_have_to_be_green(self):
+        for runs, text in (((("tests", "completed", "failure"),), "red"), ((("tests", "in_progress", None),), "still running"),
+                           ((), "No check has reported"), ((("tests", "completed", "skipped"),), "started by hand"),
+                           ((("lint", "completed", "success"), ("tests", "completed", "skipped")), "started by hand")):
+            puts, asked, err, _ = self.start(checks_after=runs)
+            self.assertEqual((puts, len(asked)), ([], 1), runs)
+            self.assertIn(text, err, runs)
+        some_skipped = (("tests", "completed", "success"), ("linux", "completed", "skipped"))
+        self.assertIsNone(self.start(checks_after=some_skipped, own_start=0)[2], "GitHub's own run may skip a job")
+
+    def test_nothing_is_started_where_it_is_not_needed_or_not_possible(self):
+        puts, asked, err, _ = self.start(own_start=20)
+        self.assertEqual((len(puts), asked, err), (1, [], None))
+        for kw in (dict(workflow=False), dict(refused=True), dict(head_repo="someone/jobby")):
+            puts, asked, err, waited = self.start(**kw)
+            self.assertEqual((puts, asked), ([], []), kw)
+            self.assertIn("No check has reported", err, kw)
+            self.assertLess(waited, 200, "no use waiting for tests that nobody started")
+        self.assertEqual(self.start(wait=0)[1], [], "too short a wait to use the result")
+        waited = self.start(workflow=False, own_start=120, checks_after=(("tests", "in_progress", None),))[3]
+        self.assertGreaterEqual(waited, 900, "a check that comes late still gets the whole wait")
+
+    def test_a_conflict_is_named_at_once(self):
+        puts, asked, err, waited = self.start(mergeable=False)
+        self.assertEqual((puts, asked, waited), ([], [], 0))
+        self.assertIn("conflicts with main", err)
+        puts, asked, err, waited = self.start(checks_after=(), conflict_after=300)
+        self.assertEqual((puts, len(asked)), ([], 1))
+        self.assertLess(waited, 320, "a conflict that comes later is named too")
+        self.assertIn("conflicts with main", err)
+
+    def test_a_conflict_is_named_in_a_repo_with_a_gate_too(self):
+        import merge
+        from unittest import mock
+        pr = dict(self.PR, mergeable=False, base={"ref": "main"})
+        with mock.patch.object(merge, "api", lambda path, *a, **k: pr), mock.patch.object(merge, "has_gate", lambda r: True), \
+                mock.patch.object(merge, "wait_green", lambda *a: self.fail("no use waiting for the gate")):
+            with self.assertRaisesRegex(merge.Failed, "conflicts with main"):
+                merge.merge("me/skills", 5)
+
+    def test_the_default_wait_covers_tests_of_ten_minutes_and_a_given_one_counts(self):
+        slow = (("tests", "in_progress", None),)
+        self.assertGreaterEqual(self.start(checks_after=slow, own_start=0)[3], 900)
+        self.assertLess(self.start(checks_after=slow, own_start=0, wait=100)[3], 120)
+        self.assertLess(self.start(checks_after=slow, wait=100)[3], 120, "a start does not lengthen the wait")
 
     def test_the_head_branch_is_deleted_only_in_the_repo_it_was_merged_into(self):
         """A PR from a fork names the fork's branch: a branch of the same name here is not its to delete."""
@@ -1204,16 +1317,30 @@ class RunTests(unittest.TestCase):
             env = dict(os.environ)
             self.assertEqual(merge.run_tests([sys.executable, "-c", "import os, sys; print(os.getcwd()); sys.exit(3)"], work, env, log, 60), 3)
             self.assertEqual(Path(log.read_text().strip()).resolve(), work.resolve())
-            alive = work / "alive"
-            late = f"import time; time.sleep(6); open({str(alive)!r}, 'w').close()"
-            sleeper = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {late!r}])"
-            start = time.time()
-            with self.assertRaises(merge.Failed):
-                merge.run_tests([sys.executable, "-c", sleeper], work, env, log, 2)
-            self.assertLess(time.time() - start, 5)
-            if os.name == "nt":
-                time.sleep(6)
-                self.assertFalse(alive.exists(), "the grandchild was still running after the timeout")
+            # The grandchild writes its process id and holds that file open for two minutes. On a busy machine it may not
+            # be up when the timeout strikes, and then nothing is tested: so again with a longer timeout.
+            for limit in (2, 10, 40):
+                held = work / f"held-{limit}"
+                hold = (f"import os, time; f = open({str(held)!r}, 'w'); f.write(str(os.getpid())); f.flush(); time.sleep(120)")
+                sleeper = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {hold!r}])"
+                start = time.time()
+                with self.assertRaises(merge.Failed):
+                    merge.run_tests([sys.executable, "-c", sleeper], work, env, log, limit)
+                self.assertLess(time.time() - start, limit + 40, "it waited for the grandchild")
+                if held.exists() and held.read_text():
+                    break
+            else:
+                self.fail("the grandchild never started, so nothing was tested")
+            if os.name != "nt":
+                os.kill(int(held.read_text()), 9)       # only Windows ends the whole tree; leave nothing behind here
+                return
+            end = time.time() + 30
+            while held.exists():        # Windows deletes the file only once the process that holds it is gone
+                try:
+                    held.unlink()
+                except PermissionError:
+                    self.assertLess(time.time(), end, "the grandchild was still running after the timeout")
+                    time.sleep(0.2)
 
 
 class GuardWithoutGate(unittest.TestCase):

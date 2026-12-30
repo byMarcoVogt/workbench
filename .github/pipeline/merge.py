@@ -26,6 +26,9 @@ import rules
 from common import CONTEXTS, NO_WINDOW, Failed, api, config, main, paged, repo_entry, run
 from sync import sync
 
+WAIT_GATE, WAIT_CHECKS = 180, 900     # seconds: the gate answers in seconds, a project's own tests may take ten minutes
+TESTS = "tests.yml"                 # the workflow a repo without a gate runs its tests in
+START_AFTER = 60                    # seconds GitHub gets to start the tests itself
 OK = {"success", "neutral", "skipped"}      # a check run that ended like this does not stand in the way
 KEEP_ENV = {"PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE",
             "HOMEDRIVE", "HOMEPATH", "USERNAME", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
@@ -93,7 +96,8 @@ def paged_runs(repo: str, sha: str, every: str = "latest") -> list:
 
 def checks(repo: str, sha: str) -> dict:
     """Every check run and every status on this commit: {name: (state, text)}. state is success, pending or the
-    red result GitHub gave. Two checks of the same name both count: one does not hide the other."""
+    red result GitHub gave. Two checks of the same name both count: one does not hide the other. A job skipped in a
+    run started by hand is not green: it may be the test job, left out because it only runs for pull requests."""
     got = {}
 
     def add(name: str, value: tuple) -> None:
@@ -102,9 +106,17 @@ def checks(repo: str, sha: str) -> dict:
             key, n = f"{name} ({n})", n + 1
         got[key] = value
 
-    for c in paged_runs(repo, sha):
+    runs, by_hand = paged_runs(repo, sha), set()
+    if any(c["conclusion"] == "skipped" for c in runs):
+        found = api(f"repos/{repo}/actions/runs?head_sha={sha}&event=workflow_dispatch&per_page=100")
+        if found is None:
+            raise Failed("GitHub does not say which run a skipped check belongs to, nothing was merged.")
+        by_hand = {r["check_suite_id"] for r in found.get("workflow_runs", [])}
+    for c in runs:
         if c["status"] != "completed":
             add(c["name"], ("pending", c["status"]))
+        elif c["conclusion"] == "skipped" and (c.get("check_suite") or {}).get("id") in by_hand:
+            add(c["name"], ("skipped", "in a run started by hand, so it tested nothing"))
         else:
             add(c["name"], ("success" if c["conclusion"] in OK else c["conclusion"] or "failure", ""))
     combined = api(f"repos/{repo}/commits/{sha}/status") or {"statuses": []}
@@ -193,12 +205,48 @@ def local_tests(repo: str, number: int, sha: str, command: list) -> None:
     print("local tests green")
 
 
+def refuse_conflict(pr: dict) -> None:
+    """A pull request that conflicts with its base cannot be merged, and GitHub starts no pull request checks for it, so
+    waiting is no use. mergeable is None while GitHub still works it out; only a plain False counts."""
+    if pr.get("mergeable") is False:
+        raise Failed(f"The pull request conflicts with {pr['base']['ref']}, nothing was merged. Merge the base "
+                     "into the branch, solve the conflict and push.")
+
+
+def start_tests(repo: str, pr: dict) -> bool:
+    """Start the repo's test workflow on the PR's branch. A repo may run its tests only when a draft becomes ready, so a
+    later commit has no check. False when the repo has no such workflow, it cannot be started by hand, or the branch
+    lives in a fork. This only asks for the tests: their result on the head commit still decides."""
+    if ((pr["head"].get("repo") or {}).get("full_name") or "").lower() != repo.lower():
+        return False
+    workflow = f"repos/{repo}/actions/workflows/{TESTS}"
+    try:
+        if api(workflow) is None:
+            return False
+        api(f"{workflow}/dispatches", "POST", {"ref": pr["head"]["ref"]})
+    except Failed as e:
+        print(f"could not start {TESTS}: {e}", flush=True)
+        return False
+    print(f"no check on this commit yet, started {TESTS} on {pr['head']['ref']}", flush=True)
+    return True
+
+
 def wait_checks(repo: str, number: int, sha: str, seconds: int) -> None:
     """For a repo without a gate: wait until there is at least one check and every check is green. A red one
-    refuses at once, a pending or missing one after the wait. The one exception is in local_tests()."""
-    end = time.time() + seconds
+    refuses at once, a pending or missing one after the wait. Without any check it refuses a conflict at once and
+    otherwise asks once for the tests, if the wait leaves them time; when they cannot be started, it waits only
+    WAIT_GATE for a first check. The one exception is in local_tests()."""
+    start, asked = time.time(), False
+    end = first = start + seconds       # first: until when a check has to be there at all
     while True:
         got = checks(repo, sha)
+        if not got:
+            pr = api(f"repos/{repo}/pulls/{number}")
+            refuse_conflict(pr)
+            if not asked and START_AFTER <= time.time() - start < seconds:
+                asked = True
+                if pr["head"]["sha"] != sha or not start_tests(repo, pr):
+                    first = min(end, start + WAIT_GATE)
         red = {n: v for n, v in got.items() if v[0] not in ("success", "pending")}
         if red:
             command = local_command(repo)
@@ -208,7 +256,7 @@ def wait_checks(repo: str, number: int, sha: str, seconds: int) -> None:
                          "\n".join(f"  {n}: {state} {text}".rstrip() for n, (state, text) in red.items()))
         if got and all(state == "success" for state, _ in got.values()):
             return
-        if time.time() > end:
+        if time.time() > (end if got else first):
             if not got:
                 raise Failed("No check has reported on this commit, nothing was merged. A repo without a gate is "
                              "merged only on green checks.")
@@ -239,6 +287,7 @@ def merge_nogate(repo: str, number: int, pr: dict, wait: int, live: str | None =
     if not pr["merged"]:
         if pr["state"] != "open":
             raise Failed(f"Pull request {number} is closed, not merged.")
+        refuse_conflict(pr)
         sha = pr["head"]["sha"]
         wait_checks(repo, number, sha, wait)
         now = api(f"repos/{repo}/pulls/{number}")
@@ -262,13 +311,15 @@ def merge_nogate(repo: str, number: int, pr: dict, wait: int, live: str | None =
     print(f"fetched {path}, not pulled: it may hold edits that are not on main")
 
 
-def merge(repo: str, number: int, wait: int = 180, live: str | None = None) -> None:
+def merge(repo: str, number: int, wait: int | None = None, live: str | None = None) -> None:
     pr = api(f"repos/{repo}/pulls/{number}")
     if pr is None:
         raise Failed(f"{repo} has no pull request {number}")
     if not has_gate(repo):
-        return merge_nogate(repo, number, pr, wait, live)
+        return merge_nogate(repo, number, pr, WAIT_CHECKS if wait is None else wait, live)
+    wait = WAIT_GATE if wait is None else wait
     if not pr["merged"]:
+        refuse_conflict(pr)
         sha = pr["head"]["sha"]
         wait_green(repo, sha, wait)
         api(f"repos/{repo}/pulls/{number}/merge", "PUT",
@@ -304,7 +355,8 @@ def cli() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", required=True)
     ap.add_argument("--pr", type=int, required=True)
-    ap.add_argument("--wait", type=int, default=180, help="seconds to wait for the gate (or the checks) and for the tag")
+    ap.add_argument("--wait", type=int, help=f"seconds to wait: for the gate and the tag {WAIT_GATE}, "
+                    f"for the checks of a repo without a gate {WAIT_CHECKS}")
     ap.add_argument("--live", help="repo without a gate: its clone on this machine, if not found by name")
     a = ap.parse_args()
     merge(a.repo, a.pr, a.wait, a.live)
