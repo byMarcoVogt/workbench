@@ -25,7 +25,7 @@ Contract (the one home of route's input and output; SKILL.md says when and how t
           run_log     what marking the Run Log did: marked, skipped (with why) or failed
           model_map   for a call by role: the map file the row came from
           if_unavailable   the role row's "If unavailable" cell, on any state but ok, for a call by role
-          cli_update  only when keeping a command line current did something (see Codex.keep_current)
+          cli_update  only when keeping a command line current did something (see command_line.py)
           A call that fails before any model runs prints {state, error} and, by role, if_unavailable.
           unavailable: the provider the name needs is not installed (its command line is not on PATH).
 
@@ -48,7 +48,8 @@ A provider is one small class that lists its models (catalog), turns the profile
 (read). The model name decides the provider. Everything else here is shared. Route inspects no content
 and keeps no list of versions, model ids or efforts. A provider whose command line is not installed is
 unavailable; the others still work.
-Once a day, before it reads the GPT catalog, Route updates the Codex CLI when a newer release is out.
+Once a day Route updates a command line when a newer release is out: Codex before it reads the GPT catalog,
+Claude before a Claude run, and never while another Claude run is active (see command_line.py).
 """
 from __future__ import annotations
 
@@ -58,22 +59,20 @@ import json
 import os
 import re
 import secrets
-import shutil
 import subprocess
 import sys
 import threading
 import time
 import tomllib
-import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))    # python -I leaves this folder out
+from command_line import TIMEOUT, CommandLine, UpdatedWhenQuiet, child_env, data_dir, runs_dir, spawn, tokens, version  # noqa: E402
+
 FORMAT = 4                       # meta.json of this Route; older records stay readable, only list skips them
-TIMEOUT = 3 * 3600               # a run that takes longer than this is stopped and ends as error
 LIMIT = re.compile(r"usage limit|rate.?limit|hit your limit|\b429\b|too many requests", re.I)
 RESETS = re.compile(r"(?:try again at|resets?(?: at)?)\s+([^.\n|]+)", re.I)
-DROP_ENV = ("CLAUDE", "ANTHROPIC", "OPENAI_API_KEY")   # the child starts like one opened by hand, on its own login
 WINDOWS = {300: "5h", 10080: "week"}
-CODEX_LATEST = "https://registry.npmjs.org/@openai/codex/latest"   # the newest release of the Codex CLI
 
 # The capability profile, defined once (roadmap decision 10): what a receiver may do. Each provider
 # translates it into its own flags in prepare() and run(), and says in grants() what it cannot give.
@@ -105,16 +104,6 @@ class Unavailable(Failed):
     state = "unavailable"
 
 
-def data_dir() -> Path:
-    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "route"     # where records always were
-
-
-def runs_dir() -> Path:
-    if os.environ.get("ROUTE_RUNS"):
-        return Path(os.environ["ROUTE_RUNS"])
-    return data_dir() / "runs"
-
-
 def config() -> dict:
     """route's own settings file; missing or unreadable means none."""
     path = Path(os.environ.get("ROUTE_CONFIG") or data_dir() / "config.json")
@@ -140,25 +129,6 @@ def map_places() -> list[Path]:
 def map_file() -> Path:
     places = map_places()
     return next((p for p in places if p.is_file()), places[0])
-
-
-KEEP_ENV = ("CLAUDE_CODE_ENABLE_TELEMETRY",)   # the Run Log's export reaches a Claude child too (issue 115)
-
-
-def child_env() -> dict:
-    return {k: v for k, v in os.environ.items() if k.upper() in KEEP_ENV or not k.upper().startswith(DROP_ENV)}
-
-
-def spawn(argv: list[str], text: str, cwd: Path, timeout: float = TIMEOUT, env: dict | None = None) -> dict:
-    """Runs one provider command line. No shell, no lock, no wait of Route's own."""
-    try:
-        p = subprocess.run(argv, input=text, capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", cwd=str(cwd), env=env or child_env(), timeout=timeout)
-        return {"code": p.returncode, "out": p.stdout or "", "err": p.stderr or ""}
-    except subprocess.TimeoutExpired:
-        return {"code": -1, "out": "", "err": f"stopped after {timeout:.0f} seconds without an answer"}
-    except OSError as e:
-        return {"code": -1, "out": "", "err": f"cannot start {argv[0]}: {e}"}
 
 
 def text_of(path: Path) -> str:
@@ -217,12 +187,9 @@ def complete(out: dict) -> dict | str:
 
 # ---------------------------------------------------------------- providers
 
-class Provider:
+class Provider(CommandLine):
     """One family of models. Subclasses fill in the three parts; usage() is optional."""
-    name = ""
-    cli = ""                          # the command line's name on PATH
     families: tuple[str, ...] = ()    # only for a provider without a catalog: the words that mark a name as its own
-    cli_update: dict | None = None    # what keeping the command line current did in this call, when it did anything
 
     def catalog(self) -> dict[str, list[str]] | None:
         """Model id -> efforts, from the provider's live catalog; None when it offers none."""
@@ -246,13 +213,6 @@ class Provider:
         """What of the profile this provider cannot give, each with the reason; empty: all of it."""
         return {}
 
-    def exe(self) -> list[str] | None:
-        """The command line that starts the provider, or None when it is not installed."""
-        if not self.cli:                # a provider that needs no command line
-            return []
-        found = shutil.which(self.cli)
-        return [found] if found else None
-
     def require(self) -> list[str]:
         exe = self.exe()
         if exe is None:
@@ -268,6 +228,7 @@ class Provider:
 class Codex(Provider):
     """GPT through the Codex command line, on the user's own Codex login."""
     name, cli = "gpt", "codex"
+    release = "https://registry.npmjs.org/@openai/codex/latest"
     OFF = ("apps", "plugins", "browser_use", "computer_use")    # connectors, and what acts outside the sandbox
 
     def __init__(self):
@@ -276,46 +237,10 @@ class Codex(Provider):
     def home(self) -> Path:
         return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 
-    def latest(self) -> str:
-        with urllib.request.urlopen(CODEX_LATEST, timeout=15) as r:
-            return json.load(r)["version"]
-
-    def keep_current(self) -> None:
-        """At most once a day, before the catalog is read: updates the CLI when it is behind. Never stops a call."""
-        stamp, today = runs_dir().parent / "codex-update.json", datetime.date.today().isoformat()
-        try:
-            if json.loads(stamp.read_text(encoding="utf-8")).get("checked") == today:
-                return
-        except (OSError, ValueError, AttributeError):
-            pass
-        stamp.parent.mkdir(parents=True, exist_ok=True)
-        stamp.write_text(json.dumps({"checked": today}), encoding="utf-8")   # first, so a failure is not retried all day
-        ask = lambda *args, t=60: spawn(self.exe() + list(args), "", Path.cwd(), timeout=t)
-        installed = ask("--version")["out"].strip()
-        try:
-            newest = self.latest()
-        except Exception as e:      # offline, or a reply broken off halfway
-            self.cli_update = {"state": "failed", "installed": installed, "error": f"cannot read the latest release: {e!r}"}
-            return
-        if installed and version(installed) >= version(newest):
-            return
-        env = child_env()
-        if os.environ.get("SystemRoot"):   # Windows' own tar first: Git Bash's GNU tar reads C:\ as a host name
-            env["PATH"] = str(Path(os.environ["SystemRoot"]) / "System32") + os.pathsep + env.get("PATH", "")
-        raw = spawn(self.exe() + ["update"], "", Path.cwd(), timeout=600, env=env)
-        now = ask("--version")["out"].strip()
-        done = raw["code"] == 0 and version(now) >= version(newest)
-        self.cli_update = {"state": "updated" if done else "failed", "installed": now or installed, "latest": newest}
-        if not done:
-            self.cli_update["error"] = (raw["err"] or raw["out"]).strip()[-500:] or f"exit code {raw['code']}"
-
     def catalog(self) -> dict[str, list[str]] | None:
         if self._catalog is None:
             self.require()
-            try:
-                self.keep_current()
-            except Exception as e:      # keeping the CLI current never stops a call, not even a stamp it cannot write
-                self.cli_update = {"state": "failed", "error": f"{type(e).__name__}: {e}"}
+            self.try_current()
             raw = spawn(self.exe() + ["debug", "models"], "", Path.cwd(), timeout=120)
             try:
                 models = json.loads(raw["out"])["models"]
@@ -437,9 +362,10 @@ class Codex(Provider):
             p.kill()
 
 
-class Claude(Provider):
+class Claude(UpdatedWhenQuiet, Provider):
     """Claude through the Claude command line, started as an outsider: no rules files, memory, skills or hooks."""
     name, cli = "claude", "claude"
+    release = "https://registry.npmjs.org/@anthropic-ai/claude-code/latest"
     families = ("claude", "fable", "opus", "sonnet", "haiku")
 
     def spell(self, name: str) -> str:
@@ -455,6 +381,7 @@ class Claude(Provider):
 
     def prepare(self, job: dict) -> None:
         """A named connector is one of the user's MCP servers: the project's .mcp.json, then ~/.claude.json."""
+        self.try_current()
         job["servers"] = {}
         if not job["profile"]["connectors"]:
             return
@@ -543,17 +470,6 @@ PROVIDERS: list[Provider] = [Codex(), Claude()]
 
 
 # ---------------------------------------------------------------- names, roles
-
-def tokens(name: str) -> list[str]:
-    return [t for t in re.split(r"[\s_\-/]+", name.strip().lower()) if t]
-
-
-def version(model_id: str) -> tuple:
-    for t in tokens(model_id):
-        if re.fullmatch(r"\d+(?:\.\d+)*", t):
-            return tuple(int(x) for x in t.split("."))
-    return ()
-
 
 def resolve(name: str) -> tuple[Provider, str, list[str] | None]:
     """The provider, the model id and its efforts (None: not checked) for a name. Fails before any model call."""

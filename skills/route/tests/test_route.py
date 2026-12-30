@@ -3,19 +3,25 @@
     python -m unittest discover -s tests        (from this skill's folder)
 """
 import contextlib
+import datetime
 import importlib.util
 import io
 import json
 import os
 import re
 import sys
+import shutil
+import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+import command_line  # noqa: E402
 import guard_hook  # noqa: E402
 import route  # noqa: E402
 
@@ -63,10 +69,15 @@ class Base(unittest.TestCase):
                    mock.patch.object(route.Claude, "exe", lambda self: STANDIN + ["claude"]),
                    mock.patch.object(route, "PROVIDERS", [route.Codex(), route.Claude()]),
                    mock.patch.object(route, "__file__", str(self.tmp / "install" / "route" / "route.py")),
+                   mock.patch.object(route.Claude, "in_use", lambda self: False),
+                   mock.patch.object(route.Claude, "latest", autospec=True, return_value="99.0.0"),
                    mock.patch.object(route.Codex, "latest", autospec=True, return_value="99.0.0")]
         for p in patches:
-            self.latest = p.start()
+            self.claude_latest, self.latest = getattr(self, "latest", None), p.start()
             self.addCleanup(p.stop)
+        # Claude counts as checked today; the tests of its update remove this
+        (self.tmp / "claude-update.json").write_text(json.dumps({"checked": datetime.date.today().isoformat()}),
+                                                     encoding="utf-8")
 
     def new_call(self):
         """Route as a new process: providers that have not read their catalog yet."""
@@ -353,6 +364,164 @@ class CliUpdate(Base):
         code, res = self.send("--model", "opus")
         self.assertEqual((code, self.latest.call_count), (0, 0))
         self.assertFalse((self.tmp / "codex-update.json").exists())
+
+
+class ClaudeUpdate(Base):
+    """Once a day, route brings the Claude CLI up to the latest release, but never between the runs of a series."""
+    def setUp(self):
+        super().setUp()
+        (self.tmp / "claude-update.json").unlink()
+        self.claude_latest.return_value = "99.1.0"
+
+    def earlier_run(self, ended=None, started=0):
+        """A Claude run in the records: ended so many seconds ago, or not ended (None)."""
+        run = self.tmp / "runs" / "20261201-000000-claude-abc123"
+        run.mkdir(parents=True, exist_ok=True)
+        if ended is not None:
+            (run / "meta.json").write_text("{}", encoding="utf-8")
+            os.utime(run / "meta.json", (time.time() - ended,) * 2)
+        os.utime(run, (time.time() - started,) * 2)
+
+    def state(self, res):
+        return res.get("cli_update", {}).get("claude", {}).get("state")
+
+    def updates(self):
+        return [c for c in self.calls() if c == ["claude", "update"]]
+
+    def test_outdated_cli_is_updated_before_the_run(self):
+        code, res = self.send("--model", "opus")
+        self.assertEqual((code, self.state(res)), (0, "updated"))
+        self.assertEqual(res["cli_update"]["claude"]["installed"], "99.1.0 (Claude Code)")
+        self.assertEqual([c[1] for c in self.calls()], ["--version", "update", "--version", "-p"])
+        self.assertFalse((self.tmp / "claude-update.lock").exists())
+
+    def test_second_call_the_same_day_checks_nothing(self):
+        self.send("--model", "opus")
+        self.new_call()
+        code, res = self.send("--model", "opus")
+        self.assertEqual((code, self.state(res), self.claude_latest.call_count), (0, None, 1))
+
+    def test_current_cli_is_left_alone(self):
+        self.claude_latest.return_value = "99.0.0"
+        code, res = self.send("--model", "opus")
+        self.assertEqual((code, self.state(res), self.updates()), (0, None, []))
+
+    def test_failed_update_and_offline_still_run(self):
+        code, res = self.send("--model", "opus", case="update-fails")
+        self.assertEqual((code, res["state"], self.state(res)), (0, "ok", "failed"))
+        self.assertIn("could not download", res["cli_update"]["claude"]["error"])
+        (self.tmp / "claude-update.json").unlink()
+        shutil.rmtree(self.tmp / "runs")
+        self.claude_latest.side_effect = OSError("network is unreachable")
+        self.new_call()
+        code, res = self.send("--model", "opus")
+        self.assertEqual((code, res["state"], self.state(res)), (0, "ok", "failed"))
+
+    def test_no_update_while_a_run_is_active_or_just_ended(self):
+        for run in ({"started": 3600}, {"ended": 60, "started": 3600}):
+            with self.subTest(run):
+                self.earlier_run(**run)
+                self.new_call()
+                code, res = self.send("--model", "opus")
+                self.assertEqual((code, res["state"], self.state(res)), (0, "ok", "waiting"))
+                self.assertFalse((self.tmp / "claude-update.json").exists(), "the next call must look again")
+                shutil.rmtree(self.tmp / "runs")
+        self.assertEqual(self.updates(), [])
+
+    def test_runs_long_over_or_killed_do_not_block(self):
+        for run in ({"ended": command_line.QUIET + 60, "started": 9999}, {"started": route.TIMEOUT + 60}):
+            with self.subTest(run):
+                self.earlier_run(**run)
+                self.assertEqual(route.Claude().busy(), "")
+                shutil.rmtree(self.tmp / "runs")
+
+    def test_no_update_while_the_program_runs_outside_route(self):
+        with mock.patch.object(route.Claude, "in_use", lambda self: True):
+            code, res = self.send("--model", "opus")
+        self.assertEqual((code, self.state(res), self.updates()), (0, "waiting", []))
+
+    def test_calls_that_start_together_update_once_and_all_wait_for_it(self):
+        after = []
+        def one():
+            route.Claude().try_current()
+            after.append((self.tmp / "codex" / "standin-claude-updated").is_file())
+        threads = [threading.Thread(target=one) for _ in range(5)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        self.assertEqual((after, len(self.updates())), ([True] * 5, 1))
+
+    def test_call_that_arrives_during_the_update_waits_for_it(self):
+        started, go, after = threading.Event(), threading.Event(), []
+        def slow(_):
+            started.set()
+            go.wait(30)
+            return "99.1.0"
+        self.claude_latest.side_effect = slow
+        def one():
+            route.Claude().try_current()
+            after.append((self.tmp / "codex" / "standin-claude-updated").is_file())
+        first, second = threading.Thread(target=one), threading.Thread(target=one)
+        first.start()
+        try:
+            self.assertTrue(started.wait(30))
+            self.assertTrue((self.tmp / "claude-update.json").is_file(), "the stamp is there before the update")
+            second.start()
+            second.join(0.6)
+            self.assertTrue(second.is_alive(), "the second call went on while the first was still updating")
+        finally:
+            go.set()
+            first.join()
+            if second.ident:
+                second.join()
+        self.assertEqual((after, len(self.updates())), ([True, True], 1))
+
+    def test_unreadable_version_is_named_after_the_update(self):
+        real, asked = command_line.spawn, []
+        def spawn(argv, *args, **kw):
+            if argv[-1] == "--version" and not asked:
+                asked.append(argv)
+                return {"code": -1, "out": "", "err": "stopped"}
+            return real(argv, *args, **kw)
+        claude = route.Claude()
+        with mock.patch.object(command_line, "spawn", spawn):
+            claude.try_current()
+        self.assertEqual(claude.cli_update["state"], "updated")
+        self.assertIn("could not be read", claude.cli_update["why"])
+
+    def test_claude_behind_a_script_is_not_updated_and_says_so(self):
+        claude = route.Claude()
+        with mock.patch.object(route.Claude, "exe", lambda self: ["C:/npm/claude.CMD"]):
+            claude.try_current()
+        self.assertEqual((claude.cli_update["state"], self.claude_latest.call_count, self.updates()), ("skipped", 0, []))
+        self.assertIn("by hand", claude.cli_update["why"])
+
+    def test_lock_left_behind_stops_no_call_for_good(self):
+        (self.tmp / "claude-update.lock").touch()
+        with mock.patch.object(command_line, "UPDATE_WAIT", 0.3):
+            code, res = self.send("--model", "opus")
+        self.assertEqual((code, res["state"], self.state(res)), (0, "ok", "failed"))
+        self.assertFalse((self.tmp / "claude-update.lock").exists())
+
+
+class InUse(unittest.TestCase):
+    def test_a_running_program_is_seen_and_a_stopped_one_is_not(self):
+        source = shutil.which("ping" if os.name == "nt" else "sleep")
+        if not source or sys.platform == "darwin":
+            self.skipTest("no program to try it with")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(shutil.copy(source, tmp))
+            with mock.patch.object(route.Claude, "exe", lambda self: [str(exe)]):
+                self.assertFalse(route.Claude().in_use())
+                p = subprocess.Popen([str(exe), *(["-n", "30", "127.0.0.1"] if os.name == "nt" else ["30"])],
+                                     stdout=subprocess.DEVNULL)
+                try:
+                    time.sleep(0.3)
+                    self.assertTrue(route.Claude().in_use())
+                finally:
+                    p.kill()
+                    p.wait()
+                time.sleep(0.3)
+                self.assertFalse(route.Claude().in_use())
 
 
 class Pipeline(Base):
@@ -719,13 +888,14 @@ class Privacy(unittest.TestCase):
 
 
 class Size(unittest.TestCase):
-    def test_check19_one_file_standard_library(self):
+    def test_check19_few_files_standard_library(self):
         folder = HERE.parent
         py = sorted(p.name for p in folder.glob("*.py"))
-        self.assertEqual(py, ["guard_hook.py", "route.py"])
-        text = (folder / "route.py").read_text(encoding="utf-8")
-        mods = {m.split(".")[0] for m in __import__("re").findall(r"^(?:from|import) (\S+)", text, flags=8)}
-        self.assertEqual(mods - set(sys.stdlib_module_names), {"__future__"} - set(sys.stdlib_module_names))
+        self.assertEqual(py, ["command_line.py", "guard_hook.py", "route.py"])
+        for name in ("route.py", "command_line.py"):
+            text = (folder / name).read_text(encoding="utf-8")
+            mods = {m.split(".")[0] for m in re.findall(r"^(?:from|import) (\S+)", text, flags=re.M)} - {"command_line"}
+            self.assertEqual(mods - set(sys.stdlib_module_names), {"__future__"} - set(sys.stdlib_module_names))
 
 
 if __name__ == "__main__":
