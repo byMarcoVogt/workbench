@@ -35,7 +35,7 @@ def call(*argv):
 
 class WithPostgres(unittest.TestCase):
     def test_refuses_a_name_without_test_ending(self):
-        for name in ("app", "port=5432 dbname=app_test", "-eapp_test"):
+        for name in ("app", "port=5432 dbname=app_test", "-eapp_test", "a" * 60 + "_test"):
             with self.subTest(name), mock.patch.object(wp.subprocess, "run") as run, self.assertRaises(SystemExit), \
                     contextlib.redirect_stderr(io.StringIO()):
                 wp.main([f"--database={name}", "--env", "A_DB", "--", "python"])
@@ -72,11 +72,16 @@ class WithPostgres(unittest.TestCase):
         self.assertEqual((code, green, seen), (1, 0, {"app_0_test", "app_1_test", "app_2_test"}))
         self.assertIn("3 files, red: b.py", out.getvalue())
 
-    def test_no_matching_file_is_red(self):
+    def test_no_file_or_two_of_one_name_is_red(self):
         with tempfile.TemporaryDirectory() as d:
-            code, err = call("--database", "app_test", "--env", "A_DB", "--cwd", d, "--each", "*.py", "--", sys.executable)
-        self.assertEqual(code, 1)
-        self.assertIn("the tests did not run", err)
+            (Path(d) / "sub" / "folder.py").mkdir(parents=True)
+            for name in ("a.py", "sub/a.py"):
+                (Path(d) / name).write_text("")
+            for glob in ("*.txt", "sub/f*.py", "", "**/a.py"):
+                with self.subTest(glob):
+                    code, err = call("--database", "app_test", "--env", "A_DB", "--cwd", d, "--each", glob, "--", sys.executable)
+                    self.assertEqual(code, 1)
+                    self.assertIn("the tests did not run", err)
 
     @unittest.skipIf(MISSING, MISSING)
     def test_a_changed_pid_file_stops_nobody_else(self):

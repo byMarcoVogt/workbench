@@ -99,13 +99,16 @@ def main(argv: list | None = None) -> int:
     p.add_argument("--jobs", type=int, default=1, help="how many files run at the same time")
     p.add_argument("command", nargs="+")
     a = p.parse_args(argv)
-    if not re.fullmatch(r"[a-z][a-z0-9_]*_test", a.database) or not re.fullmatch(r"[a-z][a-z0-9_]*", a.user):
-        p.error("--database must be a plain name that ends in _test, --user a plain name")
-    files = sorted(Path(a.cwd).glob(a.each), key=lambda f: -f.stat().st_size) if a.each else [None]  # the longest first
-    if not files:
-        print(f"with_postgres: no file matches {a.each}, the tests did not run", file=sys.stderr)
-        return 1
-    bases = [a.database] if not a.each else [f"{a.database[:-5]}_{i}_test" for i in range(len(files))]
+    if not re.fullmatch(r"[a-z][a-z0-9_]{0,40}_test", a.database) or not re.fullmatch(r"[a-z][a-z0-9_]*", a.user):
+        p.error("--database must be a plain short name that ends in _test, --user a plain name")
+    files = [None]
+    if a.each is not None:
+        files = sorted((f for f in Path(a.cwd).glob(a.each or "?") if f.is_file()), key=lambda f: -f.stat().st_size)  # longest first
+        if not files or len({f.name for f in files}) < len(files):
+            print(f"with_postgres: {a.each!r} matches {'two files of one name' if files else 'no file'}, the tests did not run",
+                  file=sys.stderr)
+            return 1
+    bases = [a.database] if a.each is None else [f"{a.database[:-5]}_{i}_test" for i in range(len(files))]
     with tempfile.TemporaryDirectory(prefix="with-postgres-", ignore_cleanup_errors=True) as tmp:
         data, log, port = Path(tmp) / "data", Path(tmp) / "server.log", free_port()
         env = test_env(Path(tmp) / "home")
@@ -130,7 +133,7 @@ def main(argv: list | None = None) -> int:
                       + log.read_text("utf-8", errors="replace")[-3000:], file=sys.stderr)
                 return 1
             envs = [{**env, **{n: f"host=127.0.0.1 port={port} dbname={base} user={a.user}" for n in a.env}} for base in bases]
-            if not a.each:
+            if a.each is None:
                 return subprocess.run(a.command, cwd=a.cwd, env=envs[0]).returncode
             with ThreadPoolExecutor(max(1, a.jobs)) as pool:
                 codes = list(pool.map(lambda e, f: one_file(a.command, a.cwd, e, f), envs, files))
