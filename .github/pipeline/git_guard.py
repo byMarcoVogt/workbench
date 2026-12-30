@@ -25,6 +25,7 @@ READ_ONLY = {"status", "log", "diff", "show", "fetch", "pull", "worktree", "bran
              "shortlog", "reflog", "check-ignore", "rev-list", "name-rev", "version", "help", "ls-tree", "gc",
              "show-ref", "archive"}     # archive writes to stdout or to its -o file; an -o inside a live clone is denied
 STASH_READ = re.compile(r"[ \t]+(list|show)(?![\w-])")      # git stash alone changes the folder, these two only read
+WRITES_FILE = re.compile(r"--ou")                            # --output, also shortened: writes a file (--oneline does not)
 GIT =re.compile(r"""\bgit(?:\.exe)?(?P<opts>(?:\s+(?:-c\s+\S+|-C\s+(?:"[^"]*"|'[^']*'|\S+)|--[a-z-]+(?:=\S+)?))*)\s+(?P<sub>[a-z][a-z-]*)""")
 DASH_C = re.compile(r"""-C\s+("[^"]*"|'[^']*'|\S+)""")
 CD = re.compile(r"""\b(?:cd|pushd|set-location|sl|chdir)\s+(?:/d\s+)?("[^"]*"|'[^']*'|[^\s;&|)]+)""")
@@ -216,7 +217,8 @@ def decide(payload: dict, cfg: dict) -> str | None:
             path = path if ABSOLUTE.match(path) else posixpath.normpath(norm(where).rstrip("/") + "/" + path)
             on_live = on_live_copy(path)
             sub = "archive -o"
-        reads = sub in READ_ONLY or (sub == "stash" and STASH_READ.match(raw, m.end()))
+        reads = sub in READ_ONLY or (sub == "stash" and STASH_READ.match(raw, m.end())
+                                     and not WRITES_FILE.search(re.sub(r"""["'`^/\\]""", "", call)))
         if on_live and not reads:
             return (f"'git {sub}' would change the live copy of main. It is read-only here: "
                     "create a worktree (git worktree add) and work on a branch there.")
