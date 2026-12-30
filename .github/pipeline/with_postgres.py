@@ -7,14 +7,15 @@ a service; this is the same on this machine. The database server that already ru
 
 - The new server lives in a temporary folder, listens on 127.0.0.1 only, on a free port, and has no password.
 - Every --env variable is set to that database. Its name must end in _test, so tests that check the name accept it.
-- The command gets a new, empty home folder and none of the caller's PG* variables: it finds no password file, no
-  settings and no state of the programs that run here.
+- The command gets a new, empty home folder and none of the caller's PG* variables. PGPASSFILE names a file that does
+  not exist: on Windows libpq would otherwise find the account's password file, whatever APPDATA says.
 - When the server does not start, the command does not run and the exit code is 1. Otherwise it is the command's own.
 """
 from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -52,7 +53,26 @@ def test_env(home: Path) -> dict:
     for name, folder in folders.items():
         folder.mkdir(parents=True, exist_ok=True)
         env[name] = str(folder)
+    env["PGPASSFILE"] = str(home / "no-pgpass")
     return env
+
+
+def ready(data: Path, server: subprocess.Popen) -> bool:
+    """Whether this very server accepts connections. Its own status file says so; an answer on the port does not prove it."""
+    try:
+        lines = (data / "postmaster.pid").read_text("utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    return server.poll() is None and len(lines) > 7 and lines[7].strip() == "ready"
+
+
+def stop(server: subprocess.Popen) -> None:
+    """Ends the server by its process, never by pg_ctl: that reads the number from a file the tests can write to."""
+    if os.name == "nt" and server.poll() is None:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(server.pid)], capture_output=True, creationflags=NO_WINDOW)
+    if server.poll() is None:
+        server.terminate() if os.name != "nt" else server.kill()
+    server.wait()
 
 
 def main(argv: list | None = None) -> int:
@@ -63,8 +83,8 @@ def main(argv: list | None = None) -> int:
     p.add_argument("--cwd", default=".", help="folder the command runs in")
     p.add_argument("command", nargs="+")
     a = p.parse_args(argv)
-    if not a.database.endswith("_test"):
-        p.error("--database must end in _test")
+    if not re.fullmatch(r"[a-z][a-z0-9_]*_test", a.database) or not re.fullmatch(r"[a-z][a-z0-9_]*", a.user):
+        p.error("--database must be a plain name that ends in _test, --user a plain name")
     with tempfile.TemporaryDirectory(prefix="with-postgres-", ignore_cleanup_errors=True) as tmp:
         data, log, port = Path(tmp) / "data", Path(tmp) / "server.log", free_port()
         env = test_env(Path(tmp) / "home")
@@ -81,21 +101,18 @@ def main(argv: list | None = None) -> int:
                                        "-c", "fsync=off"], stdout=out, stderr=subprocess.STDOUT, **quiet)
         try:
             end = time.monotonic() + 60
-            patient = {**quiet, "env": {**env, "PGCONNECT_TIMEOUT": "5"}}  # something else may sit on the port and never answer
-            while subprocess.run([tool("createdb"), *login, a.database], capture_output=True, **patient).returncode:
-                if server.poll() is not None or time.monotonic() > end:
-                    print("with_postgres: the server did not start, the tests did not run\n"
-                          + log.read_text("utf-8", errors="replace")[-3000:], file=sys.stderr)
-                    return 1
-                time.sleep(0.5)
+            while not ready(data, server) and server.poll() is None and time.monotonic() < end:
+                time.sleep(0.2)
+            if not ready(data, server) or subprocess.run([tool("createdb"), *login, a.database], capture_output=True,
+                                                         **quiet).returncode:
+                print("with_postgres: the server did not start, the tests did not run\n"
+                      + log.read_text("utf-8", errors="replace")[-3000:], file=sys.stderr)
+                return 1
             for name in a.env:
                 env[name] = f"host=127.0.0.1 port={port} dbname={a.database} user={a.user}"
             return subprocess.run(a.command, cwd=a.cwd, env=env).returncode
         finally:
-            subprocess.run([tool("pg_ctl"), "stop", "-D", str(data), "-m", "immediate", "-w"], capture_output=True, **quiet)
-            if server.poll() is None:
-                server.kill()
-            server.wait()
+            stop(server)
 
 
 if __name__ == "__main__":

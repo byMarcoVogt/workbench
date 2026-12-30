@@ -35,10 +35,11 @@ def call(*argv):
 
 class WithPostgres(unittest.TestCase):
     def test_refuses_a_name_without_test_ending(self):
-        with mock.patch.object(wp.subprocess, "run") as run, self.assertRaises(SystemExit), \
-                contextlib.redirect_stderr(io.StringIO()):
-            wp.main(["--database", "app", "--env", "A_DB", "--", "python"])
-        run.assert_not_called()
+        for name in ("app", "port=5432 dbname=app_test", "-eapp_test"):
+            with self.subTest(name), mock.patch.object(wp.subprocess, "run") as run, self.assertRaises(SystemExit), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                wp.main([f"--database={name}", "--env", "A_DB", "--", "python"])
+            run.assert_not_called()
 
     @unittest.skipIf(MISSING, MISSING)
     def test_own_server_own_home_and_exit_code(self):
@@ -53,9 +54,19 @@ class WithPostgres(unittest.TestCase):
         self.assertEqual(env["A_DB"], env["B_DB"])
         self.assertRegex(env["A_DB"], r"^host=127\.0\.0\.1 port=\d+ dbname=app_test user=app$")
         self.assertNotIn("port=5432 ", env["A_DB"])
-        self.assertEqual([k for k in env if k.upper().startswith("PG")], [])
+        self.assertEqual([k for k in env if k.upper().startswith("PG")], ["PGPASSFILE"])
+        self.assertTrue(env["PGPASSFILE"].startswith(env["HOME"]))
         self.assertIn("with-postgres-", env["HOME"])
         self.assertFalse(Path(env["HOME"]).parent.exists(), "the server is stopped and its folder removed")
+
+    @unittest.skipIf(MISSING, MISSING)
+    def test_a_changed_pid_file_stops_nobody_else(self):
+        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(lambda: (other.kill(), other.wait()))
+        change = ("import os, pathlib, sys; f = pathlib.Path(os.environ['HOME']).parent / 'data' / 'postmaster.pid'; "
+                  "x = f.read_text().splitlines(); x[0] = sys.argv[1]; f.write_text('\\n'.join(x))")
+        code, _ = call("--database", "app_test", "--env", "A_DB", "--", sys.executable, "-c", change, str(other.pid))
+        self.assertEqual((code, other.poll()), (0, None))
 
     @unittest.skipIf(MISSING, MISSING)
     def test_no_server_means_no_tests(self):
