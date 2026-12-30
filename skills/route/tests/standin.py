@@ -92,6 +92,17 @@ def codex(args, case):
 
 
 def claude(args, case):
+    updated = Path(os.environ["CODEX_HOME"]) / "standin-claude-updated"
+    if args[:1] == ["--version"]:
+        print(("99.1.0" if updated.is_file() else "99.0.0") + " (Claude Code)")
+        return 0
+    if args[:1] == ["update"]:
+        if case == "update-fails":
+            print("error: could not download the release", file=sys.stderr)
+            return 1
+        updated.parent.mkdir(parents=True, exist_ok=True)
+        updated.touch()
+        return 0
     sys.stdin.read()
     for line in (REC / "claude_output.jsonl").read_text(encoding="utf-8").splitlines():
         ev = json.loads(line)
