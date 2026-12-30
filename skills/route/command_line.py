@@ -115,6 +115,8 @@ class CommandLine:
         now = ask("--version")["out"].strip()
         done = raw["code"] == 0 and version(now) >= version(newest)
         self.cli_update = {"state": "updated" if done else "failed", "installed": now or installed, "latest": newest}
+        if not installed:
+            self.cli_update["why"] = "the version installed before could not be read"
         if not done:
             self.cli_update["error"] = (raw["err"] or raw["out"]).strip()[-500:] or f"exit code {raw['code']}"
 
@@ -126,9 +128,14 @@ class UpdatedWhenQuiet(CommandLine):
         """A new CLI can mean a newer model behind a bare name, so a series of runs must not see the change: no update
         while a Claude run is active or ended less than QUIET ago. The next call then looks again. Calls that start
         together wait for the one that updates, so all of them run on the same version."""
-        if self.checked_today():
+        if Path(self.exe()[-1]).suffix.lower() in (".cmd", ".bat", ".ps1"):
+            self.cli_update = {"state": "skipped", "why": f"{self.cli} starts through a script, so route cannot see "
+                                                          "whether it is in use; update it by hand"}
             return
         lock, waited, denied = self.stamp().with_suffix(".lock"), time.monotonic(), 0
+        # the stamp is written before the update, so a stamp beside a lock means the update is still going on
+        if self.checked_today() and not lock.exists():
+            return
         lock.parent.mkdir(parents=True, exist_ok=True)
         while True:
             try:

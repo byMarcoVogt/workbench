@@ -46,7 +46,7 @@ python -I <folder>/route.py send --role ROLE [--model NAME] [--effort E] --brief
 - `if_unavailable` (calls by role, on any state but `ok`): the role row's backup. Act on it yourself, and say so; route never runs a second model. `stop and tell the user` means exactly that.
 - `unavailable`: the provider is not installed on this machine (for GPT: no Codex command line). With a role, take `if_unavailable`; without one, tell the user.
 - `error` or `limit` without a role: tell the user what came back. Do not quietly switch to another model.
-- `run` is the record's id, for `evidence.py --route-run`. `cli_update` appears when route updated the Codex or Claude command line (each once a day at most) or could not; a failed update never stops the call. `waiting`: Claude is not updated while a Claude run is active or ended less than 30 minutes ago, so a series of runs keeps its model.
+- `run` is the record's id, for `evidence.py --route-run`. `cli_update` appears when route updated the Codex or Claude command line (each once a day at most) or could not; a failed update never stops the call. `waiting`: Claude was not updated because a Claude run is active or ended only recently (`why` says which), so a series of runs keeps its model. `skipped`: route cannot tell whether Claude is in use here, so the user updates it.
 
 ## Continue, list, models, usage
 

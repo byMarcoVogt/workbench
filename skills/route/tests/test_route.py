@@ -450,6 +450,51 @@ class ClaudeUpdate(Base):
         [t.join() for t in threads]
         self.assertEqual((after, len(self.updates())), ([True] * 5, 1))
 
+    def test_call_that_arrives_during_the_update_waits_for_it(self):
+        started, go, after = threading.Event(), threading.Event(), []
+        def slow(_):
+            started.set()
+            go.wait(30)
+            return "99.1.0"
+        self.claude_latest.side_effect = slow
+        def one():
+            route.Claude().try_current()
+            after.append((self.tmp / "codex" / "standin-claude-updated").is_file())
+        first, second = threading.Thread(target=one), threading.Thread(target=one)
+        first.start()
+        try:
+            self.assertTrue(started.wait(30))
+            self.assertTrue((self.tmp / "claude-update.json").is_file(), "the stamp is there before the update")
+            second.start()
+            second.join(0.6)
+            self.assertTrue(second.is_alive(), "the second call went on while the first was still updating")
+        finally:
+            go.set()
+            first.join()
+            if second.ident:
+                second.join()
+        self.assertEqual((after, len(self.updates())), ([True, True], 1))
+
+    def test_unreadable_version_is_named_after_the_update(self):
+        real, asked = command_line.spawn, []
+        def spawn(argv, *args, **kw):
+            if argv[-1] == "--version" and not asked:
+                asked.append(argv)
+                return {"code": -1, "out": "", "err": "stopped"}
+            return real(argv, *args, **kw)
+        claude = route.Claude()
+        with mock.patch.object(command_line, "spawn", spawn):
+            claude.try_current()
+        self.assertEqual(claude.cli_update["state"], "updated")
+        self.assertIn("could not be read", claude.cli_update["why"])
+
+    def test_claude_behind_a_script_is_not_updated_and_says_so(self):
+        claude = route.Claude()
+        with mock.patch.object(route.Claude, "exe", lambda self: ["C:/npm/claude.CMD"]):
+            claude.try_current()
+        self.assertEqual((claude.cli_update["state"], self.claude_latest.call_count, self.updates()), ("skipped", 0, []))
+        self.assertIn("by hand", claude.cli_update["why"])
+
     def test_lock_left_behind_stops_no_call_for_good(self):
         (self.tmp / "claude-update.lock").touch()
         with mock.patch.object(command_line, "UPDATE_WAIT", 0.3):
