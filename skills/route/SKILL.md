@@ -3,7 +3,7 @@ name: route
 description: "Use when the user or a skill wants another model to do something and hand the result back: GPT through Codex, or Claude as an outsider, by model name or by a role from the model map. Covers a second opinion, feedback, a bug check, an audit, a draft or web research, also when the user says GPT, Codex or another model, asked in words or with /route <model or role> <task>. Also continues a labelled thread, lists the models and shows the usage that is left."
 argument-hint: "<model or role> <task>"
 metadata:
-  version: "4.3.0"
+  version: "4.3.1"
 ---
 
 # route

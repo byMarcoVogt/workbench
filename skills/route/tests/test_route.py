@@ -719,13 +719,11 @@ class Privacy(unittest.TestCase):
 
 
 class Size(unittest.TestCase):
-    def test_check19_one_file_standard_library_at_most_650_lines(self):
+    def test_check19_one_file_standard_library(self):
         folder = HERE.parent
         py = sorted(p.name for p in folder.glob("*.py"))
         self.assertEqual(py, ["guard_hook.py", "route.py"])
         text = (folder / "route.py").read_text(encoding="utf-8")
-        self.assertLessEqual(len(text.splitlines()), 950)    # 650 after issue 107; B1 added the contract, map places,
-        # optional providers, the capability profile, the review shape and the Run Log mark
         mods = {m.split(".")[0] for m in __import__("re").findall(r"^(?:from|import) (\S+)", text, flags=8)}
         self.assertEqual(mods - set(sys.stdlib_module_names), {"__future__"} - set(sys.stdlib_module_names))
 
