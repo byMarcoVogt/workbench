@@ -9,6 +9,8 @@ a service; this is the same on this machine. The database server that already ru
 - Every --env variable is set to that database. Its name must end in _test, so tests that check the name accept it.
 - The command gets a new, empty home folder and none of the caller's PG* variables. PGPASSFILE names a file that does
   not exist: on Windows libpq would otherwise find the account's password file, whatever APPDATA says.
+- With --each GLOB the command runs once per matching file, --jobs at a time, each with a database of its own; {} stands
+  for the file name. Red when one run is red or no file matches.
 - When the server does not start, the command does not run and the exit code is 1. Otherwise it is the command's own.
 """
 from __future__ import annotations
@@ -22,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -75,16 +78,34 @@ def stop(server: subprocess.Popen) -> None:
     server.wait()
 
 
+def one_file(command: list, cwd: str, env: dict, file: Path) -> int:
+    """Runs the command for one test file. Its output is shown when it is red, else only one line."""
+    start = time.monotonic()
+    done = subprocess.run([x.replace("{}", file.name) for x in command], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
+    text = done.stdout.decode("utf-8", errors="replace").strip()
+    print((text[-2500:] if done.returncode else text.rpartition("\n")[2][:200])
+          + f"\n{file.name}: exit code {done.returncode}, {time.monotonic() - start:.0f} s", flush=True)
+    return done.returncode
+
+
 def main(argv: list | None = None) -> int:
     p = argparse.ArgumentParser(description="Run a command against an empty Postgres of its own.")
     p.add_argument("--database", required=True, help="name of the database, must end in _test")
     p.add_argument("--user", default="postgres")
     p.add_argument("--env", action="append", required=True, help="variable that gets the connection string; may repeat")
     p.add_argument("--cwd", default=".", help="folder the command runs in")
+    p.add_argument("--each", metavar="GLOB", help="run the command once per file that matches, seen from --cwd")
+    p.add_argument("--jobs", type=int, default=1, help="how many files run at the same time")
     p.add_argument("command", nargs="+")
     a = p.parse_args(argv)
     if not re.fullmatch(r"[a-z][a-z0-9_]*_test", a.database) or not re.fullmatch(r"[a-z][a-z0-9_]*", a.user):
         p.error("--database must be a plain name that ends in _test, --user a plain name")
+    files = sorted(Path(a.cwd).glob(a.each), key=lambda f: -f.stat().st_size) if a.each else [None]  # the longest first
+    if not files:
+        print(f"with_postgres: no file matches {a.each}, the tests did not run", file=sys.stderr)
+        return 1
+    bases = [a.database] if not a.each else [f"{a.database[:-5]}_{i}_test" for i in range(len(files))]
     with tempfile.TemporaryDirectory(prefix="with-postgres-", ignore_cleanup_errors=True) as tmp:
         data, log, port = Path(tmp) / "data", Path(tmp) / "server.log", free_port()
         env = test_env(Path(tmp) / "home")
@@ -103,14 +124,19 @@ def main(argv: list | None = None) -> int:
             end = time.monotonic() + 60
             while not ready(data, server) and server.poll() is None and time.monotonic() < end:
                 time.sleep(0.2)
-            if not ready(data, server) or subprocess.run([tool("createdb"), *login, a.database], capture_output=True,
-                                                         **quiet).returncode:
+            if not ready(data, server) or any(subprocess.run([tool("createdb"), *login, base], capture_output=True, **quiet)
+                                              .returncode for base in bases):
                 print("with_postgres: the server did not start, the tests did not run\n"
                       + log.read_text("utf-8", errors="replace")[-3000:], file=sys.stderr)
                 return 1
-            for name in a.env:
-                env[name] = f"host=127.0.0.1 port={port} dbname={a.database} user={a.user}"
-            return subprocess.run(a.command, cwd=a.cwd, env=env).returncode
+            envs = [{**env, **{n: f"host=127.0.0.1 port={port} dbname={base} user={a.user}" for n in a.env}} for base in bases]
+            if not a.each:
+                return subprocess.run(a.command, cwd=a.cwd, env=envs[0]).returncode
+            with ThreadPoolExecutor(max(1, a.jobs)) as pool:
+                codes = list(pool.map(lambda e, f: one_file(a.command, a.cwd, e, f), envs, files))
+            red = [f.name for f, code in zip(files, codes) if code]
+            print(f"with_postgres: {len(files)} files, red: {', '.join(red) or 'none'}", flush=True)
+            return 1 if red else 0
         finally:
             stop(server)
 

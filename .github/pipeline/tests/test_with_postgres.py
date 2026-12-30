@@ -60,6 +60,25 @@ class WithPostgres(unittest.TestCase):
         self.assertFalse(Path(env["HOME"]).parent.exists(), "the server is stopped and its folder removed")
 
     @unittest.skipIf(MISSING, MISSING)
+    def test_each_file_has_its_own_database_and_one_red_is_red(self):
+        see = "import os, pathlib, sys; pathlib.Path(sys.argv[1] + '.seen').write_text(os.environ['A_DB']); sys.exit('b' in sys.argv[1])"
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as out:
+            for name in ("a.py", "b.py", "c.py"):
+                (Path(d) / name).write_text("")
+            args = ["--database", "app_test", "--env", "A_DB", "--cwd", d, "--jobs", "2"]
+            code, _ = call(*args, "--each", "*.py", "--", sys.executable, "-c", see, "{}")
+            seen = {f.read_text().split("dbname=")[1].split()[0] for f in Path(d).glob("*.seen")}
+            green, _ = call(*args, "--each", "[ac].py", "--", sys.executable, "-c", see, "{}")
+        self.assertEqual((code, green, seen), (1, 0, {"app_0_test", "app_1_test", "app_2_test"}))
+        self.assertIn("3 files, red: b.py", out.getvalue())
+
+    def test_no_matching_file_is_red(self):
+        with tempfile.TemporaryDirectory() as d:
+            code, err = call("--database", "app_test", "--env", "A_DB", "--cwd", d, "--each", "*.py", "--", sys.executable)
+        self.assertEqual(code, 1)
+        self.assertIn("the tests did not run", err)
+
+    @unittest.skipIf(MISSING, MISSING)
     def test_a_changed_pid_file_stops_nobody_else(self):
         other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         self.addCleanup(lambda: (other.kill(), other.wait()))
