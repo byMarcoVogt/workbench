@@ -112,29 +112,31 @@ def main(argv: list | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="with-postgres-", ignore_cleanup_errors=True) as tmp:
         data, log, port = Path(tmp) / "data", Path(tmp) / "server.log", free_port()
         env = test_env(Path(tmp) / "home")
-        quiet = {"env": env, "creationflags": NO_WINDOW, "stdin": subprocess.DEVNULL}
+        quiet = {"env": env, "stdin": subprocess.DEVNULL}
         login = ["-h", "127.0.0.1", "-p", str(port), "-U", a.user, "--no-password"]
         done = subprocess.run([tool("initdb"), "-D", str(data), "-U", a.user, "-A", "trust", "-E", "UTF8", "--no-locale",
-                               "--no-sync"], capture_output=True, text=True, errors="replace", **quiet)
+                               "--no-sync"], capture_output=True, text=True, errors="replace", creationflags=NO_WINDOW, **quiet)
         if done.returncode:
             print(f"with_postgres: initdb failed, the tests did not run\n{done.stdout}{done.stderr}", file=sys.stderr)
             return 1
         with open(log, "wb") as out:
             # A direct child, not pg_ctl: whoever kills this process tree also kills the server.
             server = subprocess.Popen([tool("postgres"), "-D", str(data), "-p", str(port), "-c", "listen_addresses=127.0.0.1",
-                                       "-c", "fsync=off"], stdout=out, stderr=subprocess.STDOUT, **quiet)
+                                       "-c", "fsync=off"], stdout=out, stderr=subprocess.STDOUT,
+                                      creationflags=NO_WINDOW, **quiet)
         try:
             end = time.monotonic() + 60
             while not ready(data, server) and server.poll() is None and time.monotonic() < end:
                 time.sleep(0.2)
-            if not ready(data, server) or any(subprocess.run([tool("createdb"), *login, base], capture_output=True, **quiet)
-                                              .returncode for base in bases):
+            if not ready(data, server) or any(subprocess.run([tool("createdb"), *login, base], capture_output=True,
+                                                             creationflags=NO_WINDOW, **quiet).returncode for base in bases):
                 print("with_postgres: the server did not start, the tests did not run\n"
                       + log.read_text("utf-8", errors="replace")[-3000:], file=sys.stderr)
                 return 1
             envs = [{**env, **{n: f"host=127.0.0.1 port={port} dbname={base} user={a.user}" for n in a.env}} for base in bases]
             if a.each is None:
-                return subprocess.run(a.command, cwd=a.cwd, env=envs[0]).returncode
+                # No flag on purpose: the command shares this console, with a hidden one of its own its output would be lost.
+                return subprocess.run(a.command, cwd=a.cwd, env=envs[0], creationflags=0).returncode
             with ThreadPoolExecutor(max(1, a.jobs)) as pool:
                 codes = list(pool.map(lambda e, f: one_file(a.command, a.cwd, e, f), envs, files))
             red = [f.name for f, code in zip(files, codes) if code]
