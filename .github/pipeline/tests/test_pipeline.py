@@ -1013,11 +1013,14 @@ class MergeWithoutGate(unittest.TestCase):
         from unittest import mock
         where = {"full_name": head_repo} if head_repo else None
         calls, pulls = [], iter([dict(self.PR, head={"sha": h, "ref": "fix-x", "repo": where}) for h in heads])
+        no_checks = not runs and not statuses       # then merge.py looks the pull request up once more
 
         def api(path, method="GET", fields=None, raw=False):
             calls.append((method, path, fields))
             if path.endswith("/pulls/5"):
                 return next(pulls)
+            if no_checks and "/actions/workflows/" in path:
+                return None
             if "/contents/.github/pipeline" in path:
                 return [{"name": "merge.py"}] if gate else None
             if "/check-runs" in path:
@@ -1071,6 +1074,86 @@ class MergeWithoutGate(unittest.TestCase):
             self.assertIsInstance(err, Exception, (runs, statuses))
             self.assertEqual(self.merged(calls), [], (runs, statuses))
             self.assertFalse([c for c in calls if c[0] == "RUN"], "nothing fetched when nothing merged")
+
+    def start(self, checks_after=(("tests", "completed", "success"),), mergeable=None, head_repo="me/jobby", workflow=True,
+              refused=False, own_start=None, wait=None):
+        """A PR whose head commit has no check at first, on a clock that only sleep moves. own_start: seconds after
+        which GitHub starts the tests itself."""
+        import merge
+        from unittest import mock
+        clock, asked, puts = [1000.0], [], []
+        pr = {"merged": False, "state": "open", "title": "fix: x", "mergeable": mergeable, "base": {"ref": "main"},
+              "head": {"sha": SHA, "ref": "fix-x", "repo": {"full_name": head_repo}}}
+
+        def api(path, method="GET", fields=None, raw=False):
+            if method == "PUT":
+                puts.append(fields)
+            if path.endswith("/pulls/5"):
+                return pr
+            if "/contents/.github/pipeline" in path:
+                return None
+            if path.endswith("/dispatches"):
+                if refused:
+                    raise merge.Failed("HTTP 422: Workflow does not have 'workflow_dispatch' trigger")
+                asked.append((path, method, fields, clock[0] - 1000))
+                return None
+            if "/actions/workflows/" in path:
+                return {"id": 1} if workflow else None
+            if "/check-runs" in path:
+                there = asked or (own_start is not None and clock[0] >= 1000 + own_start)
+                return {"check_runs": [{"name": n, "status": s, "conclusion": c} for n, s, c in checks_after] if there else []}
+            if path.endswith("/status"):
+                return {"statuses": []}
+            return {}
+
+        def no_repo(key):
+            raise merge.Failed("not a pipeline repo")
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with mock.patch.object(merge, "api", api), mock.patch.object(merge, "run", lambda *a, **k: ""), \
+                mock.patch.object(merge, "config", lambda: {"repos": []}), mock.patch.object(merge, "repo_entry", no_repo), \
+                mock.patch.object(merge, "time", mock.Mock(time=lambda: clock[0], sleep=sleep)), mock.patch("builtins.print"):
+            try:
+                merge.merge("me/jobby", 5, wait=wait, live="C:/x")
+                err = None
+            except merge.Failed as e:
+                err = str(e)
+        return puts, asked, err, clock[0] - 1000
+
+    def test_a_commit_without_a_check_gets_its_tests_started_once(self):
+        puts, asked, err, _ = self.start()
+        self.assertIsNone(err)
+        self.assertEqual([p["sha"] for p in puts], [SHA])
+        (path, method, fields, after), = asked
+        self.assertEqual((path, method, fields), ("repos/me/jobby/actions/workflows/tests.yml/dispatches", "POST", {"ref": "fix-x"}))
+        self.assertGreaterEqual(after, 60, "GitHub gets a minute to start them itself")
+
+    def test_started_tests_still_have_to_be_green(self):
+        for runs, text in (((("tests", "completed", "failure"),), "red"), ((("tests", "in_progress", None),), "still running"),
+                           ((), "No check has reported")):
+            puts, asked, err, _ = self.start(checks_after=runs)
+            self.assertEqual((puts, len(asked)), ([], 1), runs)
+            self.assertIn(text, err, runs)
+
+    def test_nothing_is_started_where_it_is_not_needed_or_not_possible(self):
+        puts, asked, err, _ = self.start(own_start=20)
+        self.assertEqual((len(puts), asked, err), (1, [], None))
+        for kw in (dict(workflow=False), dict(refused=True), dict(head_repo="someone/jobby")):
+            puts, asked, err, _ = self.start(**kw)
+            self.assertEqual((puts, asked), ([], []), kw)
+            self.assertIn("No check has reported", err, kw)
+
+    def test_a_conflict_is_named_at_once(self):
+        puts, asked, err, waited = self.start(mergeable=False)
+        self.assertEqual((puts, asked, waited), ([], [], 0))
+        self.assertIn("conflicts with main", err)
+
+    def test_the_default_wait_covers_tests_of_ten_minutes_and_a_given_one_counts(self):
+        slow = (("tests", "in_progress", None),)
+        self.assertGreaterEqual(self.start(checks_after=slow, own_start=0)[3], 900)
+        self.assertLess(self.start(checks_after=slow, own_start=0, wait=100)[3], 120)
 
     def test_the_head_branch_is_deleted_only_in_the_repo_it_was_merged_into(self):
         """A PR from a fork names the fork's branch: a branch of the same name here is not its to delete."""
