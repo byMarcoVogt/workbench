@@ -1,5 +1,7 @@
 """Offline tests for the rules and the guard. Run: python -m unittest discover -s .github/pipeline/tests"""
+import json
 import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -1216,7 +1218,7 @@ class LocalTests(unittest.TestCase):
     UNSTARTED = ("tests", "completed", "failure", NOTE)
 
     def go(self, before, code=0, configured=True, heads=(SHA, SHA), mains=(OTHER, OTHER), statuses=(), app="github-actions", conflict=False,
-           hang=False, later=None, bases=("main",), source="me/lab"):
+           hang=False, later=None, bases=("main",), source="me/lab", cloud=None, log="all fine"):
         import merge
         from unittest import mock
         puts, ran, git, tips = [], [], [], iter(mains)
@@ -1231,6 +1233,8 @@ class LocalTests(unittest.TestCase):
                         "head": {"sha": next(pulls), "ref": "fix-x", "repo": {"full_name": source}}}
             if "/contents/.github/pipeline" in path:
                 return None
+            if path.endswith("?ref=test-runs/pr-5"):
+                return None if cloud is None else log if "log.txt" in path else cloud if isinstance(cloud, str) else json.dumps(cloud)
             runs = later if later and ran else before
             if path.endswith("/annotations"):
                 note = runs[int(path.split("/")[-2])][3]
@@ -1248,17 +1252,18 @@ class LocalTests(unittest.TestCase):
             git.append((args, cwd))
             if conflict and "merge" in args:
                 raise merge.Failed("CONFLICT")
-            return ""
+            return "tree1\n" if "rev-parse" in args else ""
 
         def tests(command, work, env, log, seconds):
             ran.append((command, work, env, [g for g in git if g[1] == work]))
             if hang:
                 raise merge.Failed("did not finish")
-            return code
+            return code[len(ran) - 1] if isinstance(code, tuple) else code
 
         def no_repo(key):
             raise merge.Failed("not a pipeline repo")
-        conf = {"repos": [], **({"local_tests": {"Me/Lab": ["python", "all.py"]}} if configured else {})}
+        conf = {"repos": [], **({"local_tests": {"Me/Lab": ["python", "all.py"]}} if configured else {}),
+                **({"cloud_tests": {"Me/Lab": self.CLOUD}} if configured == "cloud" else {})}
         with mock.patch.object(merge, "api", api), mock.patch.object(merge, "run", run), mock.patch.object(merge, "config", lambda: conf), \
                 mock.patch.object(merge, "repo_entry", no_repo), mock.patch.object(merge.time, "sleep"), \
                 mock.patch.object(merge, "run_tests", tests), mock.patch("builtins.print"), \
@@ -1303,6 +1308,83 @@ class LocalTests(unittest.TestCase):
             puts, ran, err = self.go(runs, **kw)
             self.assertEqual((puts, ran), ([], []), (runs, kw))
             self.assertTrue(err, (runs, kw))
+
+
+    CLOUD = {"command": ["python", "all.py"], "rest": [["python", "win.py"], ["python", "private.py"]]}
+    GREEN = {"head": SHA, "base": OTHER, "tree": "tree1", "command": ["python", "all.py"], "exit": 0, "seconds": 9, "system": "Linux"}
+
+    def test_a_green_cloud_run_for_the_same_content_leaves_only_the_rest(self):
+        puts, ran, err = self.go([self.UNSTARTED], configured="cloud", cloud=self.GREEN)
+        self.assertIsNone(err)
+        self.assertEqual(len(puts), 1)
+        self.assertEqual([r[0] for r in ran], self.CLOUD["rest"])
+
+    def test_a_missing_or_other_cloud_run_does_not_count(self):
+        """Then everything runs here, as without a cloud run. A repo that is not named never looks at one."""
+        for cloud, configured in ((None, "cloud"), ("not json", "cloud"), ("[]", "cloud"), ({}, "cloud"), ({**self.GREEN, "head": OTHER}, "cloud"),
+                                  ({**self.GREEN, "tree": "tree0"}, "cloud"), ({**self.GREEN, "command": ["true"]}, "cloud"), (self.GREEN, True)):
+            puts, ran, err = self.go([self.UNSTARTED], configured=configured, cloud=cloud)
+            self.assertEqual((len(puts), [r[0] for r in ran], err), (1, [["python", "all.py"]], None), cloud)
+
+    def test_red_in_the_cloud_or_in_the_rest_merges_nothing(self):
+        for cloud, code, count, text in (({**self.GREEN, "exit": 1}, 0, 0, "cloud tests are red"), ({**self.GREEN, "exit": None}, 0, 0, "cloud tests are red"),
+                                         (self.GREEN, (0, 1), 2, "local tests are red")):
+            puts, ran, err = self.go([self.UNSTARTED], configured="cloud", cloud=cloud, code=code, log="FEHLER test_x")
+            self.assertEqual((puts, len(ran)), ([], count))
+            self.assertIn(text, err or "")
+
+    def test_github_that_tests_again_makes_the_cloud_run_irrelevant(self):
+        puts, ran, err = self.go([("tests", "completed", "failure", "Process completed with exit code 1.")], configured="cloud", cloud=self.GREEN)
+        self.assertEqual((puts, ran), ([], []))
+        self.assertIn("red", err or "")
+
+
+class CloudTests(unittest.TestCase):
+    """cloud_tests.py against a real repo in a folder: what it pushes is what the command did."""
+    def test_it_records_the_real_exit_code_on_main_with_the_head_merged_in(self):
+        import tempfile
+
+        import cloud_tests
+        from unittest import mock
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            hub, clone = Path(tmp) / "hub.git", Path(tmp) / "clone"
+
+            def git(*args, cwd=clone):
+                return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false", *args], cwd=cwd,
+                                      check=True, capture_output=True, text=True, encoding="utf-8").stdout.strip()
+
+            def commit(name, text):
+                (clone / name).write_text(text)
+                git("add", name)
+                git("commit", "-qm", name)
+                return git("rev-parse", "HEAD")
+            git("init", "-q", "--bare", "-b", "main", str(hub), cwd=tmp)
+            git("clone", "-q", str(hub), str(clone), cwd=tmp)
+            git("checkout", "-qb", "main")
+            commit("a", "1")
+            git("checkout", "-qb", "fix")
+            head = commit("fix", "0")
+            git("checkout", "-q", "main")
+            base = commit("b", "1")         # main moved on after the branch began
+            git("push", "-q", "origin", "main", f"{head}:refs/pull/5/head")
+            test = [sys.executable, "-c", "import os, sys; print(sorted(f for f in os.listdir() if f != '.git')); sys.exit(int(open('fix').read()))"]
+            for want in (0, 3):
+                if want:
+                    git("checkout", "-q", "fix")
+                    head = commit("fix", "3")
+                    git("push", "-q", "origin", f"{head}:refs/pull/5/head")
+                with mock.patch("builtins.print"):
+                    self.assertEqual(cloud_tests.cloud_tests(clone, 5, test), want)
+                show = lambda f: git("show", f"test-runs/pr-5:{f}", cwd=hub)
+                got = json.loads(show("result.json"))
+                self.assertEqual((got["head"], got["base"], got["exit"], got["command"]), (head, base, want, test))
+                self.assertEqual(show("log.txt"), "['a', 'b', 'fix']")
+                git("checkout", "-q", "--detach", base)
+                git("merge", "-q", "--no-edit", head)
+                self.assertEqual(got["tree"], git("rev-parse", "HEAD^{tree}"))
+            with mock.patch("builtins.print"):      # a command that cannot start leaves a red run, not the older one
+                self.assertNotEqual(cloud_tests.cloud_tests(clone, 5, ["no-such-program-here"]), 0)
+            self.assertNotEqual(json.loads(show("result.json"))["exit"], 0)
 
 
 class RunTests(unittest.TestCase):
