@@ -13,9 +13,11 @@ The owner keeps edits in such live copies, so they are never pulled or reset.
 
 When GitHub starts no tests because the account's minutes are used up or a payment failed, a repo named under
 "local_tests" in the pipeline config is tested here instead, see local_tests(). A test that ran and is red always
-stops the merge, and once GitHub starts tests again the local run is no longer accepted.
+stops the merge, and once GitHub starts tests again the local run is no longer accepted. If the repo is also named under
+"cloud_tests", a run that cloud_tests.py left on GitHub counts for exactly the same content, and only the rest runs here.
 """
 import argparse
+import json
 import os
 import subprocess
 import tempfile
@@ -151,6 +153,49 @@ def local_command(repo: str) -> list | None:
     return found or None
 
 
+def cloud_entry(repo: str) -> dict | None:
+    """What this repo takes from a cloud run: {"cloud_tests": {"owner/name": {"command": [...], "rest": [[...], ...]}}}.
+    command is the one the cloud has to have run, rest the commands that still run here because they need this machine."""
+    return {k.lower(): v for k, v in config().get("cloud_tests", {}).items()}.get(repo.lower())
+
+
+def result_branch(number: int) -> str:
+    return f"test-runs/pr-{number}"
+
+
+def merged_clone(work: Path, number: int, base: str, head: str) -> str:
+    """Put a fresh clone on main with exactly this head commit merged in. Returns the id of the content (the tree)."""
+    run(["git", "fetch", "--quiet", "origin", f"refs/pull/{number}/head"], cwd=work)
+    run(["git", "checkout", "--quiet", "--detach", base], cwd=work)
+    run(["git", "-c", "user.name=merge", "-c", "user.email=merge@localhost", "merge", "--quiet", "--no-edit", head], cwd=work)
+    return run(["git", "rev-parse", "HEAD^{tree}"], cwd=work).strip()
+
+
+def cloud_green(repo: str, number: int, head: str, tree: str, command: list) -> bool:
+    """Whether cloud_tests.py left a green run of this command for this head commit and exactly the content that is about to
+    be merged. The content is compared with the one built here, so a run on an older main does not count. A red run for it
+    refuses the merge. Anyone who can push to the repo could forge a run, but they can also change the code."""
+    ref = result_branch(number)
+    text = api(f"repos/{repo}/contents/result.json?ref={ref}", raw=True)
+    if not text:
+        print("no cloud run for this pull request, so all tests run here", flush=True)
+        return False
+    try:
+        got = json.loads(text)
+        same = (got["head"], got["tree"], got["command"]) == (head, tree, command)
+        code = got["exit"]
+    except (ValueError, KeyError, TypeError):
+        same = False
+    if not same:
+        print("the cloud run is for another state or command, so all tests run here", flush=True)
+        return False
+    log = (api(f"repos/{repo}/contents/log.txt?ref={ref}", raw=True) or "").strip()
+    if code != 0:
+        raise Failed(f"The cloud tests are red on {head[:7]} (exit code {code}), nothing was merged:\n{log[-3000:]}")
+    print(f"cloud tests green on {head[:7]}, {got.get('system')}, {got.get('seconds')} s. The end of their log:\n{log[-1500:]}", flush=True)
+    return True
+
+
 def main_sha(repo: str) -> str:
     return api(f"repos/{repo}/git/ref/heads/main")["object"]["sha"]
 
@@ -172,8 +217,9 @@ def run_tests(command: list, work: Path, env: dict, log: Path, seconds: int) -> 
 
 def local_tests(repo: str, number: int, sha: str, command: list) -> None:
     """Run the repo's tests on this machine, in a fresh clone, on main with exactly this commit merged in (what
-    GitHub tests too). Anything but exit code 0 refuses. Afterwards everything the result rests on is looked up
-    again: the PR's commit and base, main, and that GitHub still has not started a test."""
+    GitHub tests too), or only the rest when a cloud run covers the others. Anything but exit code 0 refuses. Afterwards
+    everything the result rests on is looked up again: the PR's commit and base, main, and that GitHub still has not
+    started a test."""
     def target() -> tuple:
         pr = api(f"repos/{repo}/pulls/{number}")
         source = ((pr["head"].get("repo") or {}).get("full_name") or "").lower()
@@ -187,19 +233,21 @@ def local_tests(repo: str, number: int, sha: str, command: list) -> None:
     with tempfile.TemporaryDirectory(prefix="merge-tests-", ignore_cleanup_errors=True) as tmp:
         work, log = Path(tmp) / "repo", Path(tmp) / "log.txt"
         run(["gh", "repo", "clone", repo, str(work), "--", "--quiet"])
-        run(["git", "fetch", "--quiet", "origin", f"refs/pull/{number}/head"], cwd=work)
-        run(["git", "checkout", "--quiet", "--detach", base], cwd=work)
-        run(["git", "-c", "user.name=merge", "-c", "user.email=merge@localhost", "merge", "--quiet", "--no-edit", sha], cwd=work)
-        print(f"GitHub did not start the tests (billing). Running them here on {sha[:7]} with main {base[:7]}: {' '.join(command)}", flush=True)
+        tree = merged_clone(work, number, base, sha)
+        print(f"GitHub did not start the tests (billing). Testing {sha[:7]} with main {base[:7]}.", flush=True)
+        cloud = cloud_entry(repo)
+        commands = cloud["rest"] if cloud and cloud_green(repo, number, sha, tree, cloud["command"]) else [command]
         # only what a program needs to run: no setting of the calling session may point the tests at other files
         env = {k: v for k, v in os.environ.items() if k.upper() in KEEP_ENV}
-        try:
-            code = run_tests(command, work, env, log, 1800)
-        except OSError as e:
-            raise Failed(f"The local tests did not start, nothing was merged: {e}")
-        text = log.read_text("utf-8", errors="replace") if log.exists() else ""
-    if code:
-        raise Failed(f"The local tests are red on {sha[:7]}, nothing was merged:\n{text.strip()[-3000:]}")
+        for command in commands:
+            print(f"running here: {' '.join(command)}", flush=True)
+            try:
+                code = run_tests(command, work, env, log, 1800)
+            except OSError as e:
+                raise Failed(f"The local tests did not start, nothing was merged: {e}")
+            if code:
+                text = log.read_text("utf-8", errors="replace") if log.exists() else ""
+                raise Failed(f"The local tests are red on {sha[:7]}, nothing was merged:\n{text.strip()[-3000:]}")
     if target() != before or not not_started(repo, sha):
         raise Failed("The pull request, main or its checks moved on while the local tests ran, nothing was merged. Run merge.py again.")
     print("local tests green")
@@ -297,6 +345,11 @@ def merge_nogate(repo: str, number: int, pr: dict, wait: int, live: str | None =
         api(f"repos/{repo}/pulls/{number}/merge", "PUT",
             {"merge_method": "squash", "sha": sha, "commit_title": f"{pr['title']} (#{number})", "commit_message": ""})
         delete_head(repo, pr)
+        try:
+            if cloud_entry(repo):
+                api(f"repos/{repo}/git/refs/heads/{result_branch(number)}", "DELETE")
+        except Failed:
+            pass        # there was no cloud run
         print(f"merged #{number}: {pr['title']}")
     path = live_copy(repo, live)
     if path is None:
